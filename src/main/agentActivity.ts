@@ -65,6 +65,7 @@ export class AgentActivityTracker {
       status: backgroundRunning ? 'running' : completed ? item.status === 'cancelled' || payload.status === 'cancelled' ? 'cancelled' : failed ? 'failed' : 'completed' : 'running',
       startedAt: previous?.startedAt ?? this.now(), ...(completed && !backgroundRunning ? { completedAt: this.now() } : {}),
       ...(tool ? { tool: name } : {}), ...(typeof item.command === 'string' ? { command: item.command.slice(0, 4000) } : {}),
+      ...(kind === 'command' && typeof item.exitCode === 'number' ? { exitCode: item.exitCode } : {}),
       ...(typeof args.path === 'string' ? { detail: args.path.slice(0, 500) } : {}),
       ...(files?.length ? { files } : {}),
       ...(typeof item.aggregatedOutput === 'string' ? { output: item.aggregatedOutput.slice(-12000) } : {}),

@@ -1,4 +1,5 @@
 import { ManagedBuildTasks } from './managedBuildTasks'
+import { CreationFeedbackService } from './creationFeedbackService'
 import { INSPIRATION_FEATURES, normalizeInspirationFeatures } from '../shared/inspirationFeatures'
 import { InspirationKnowledgeStore } from './inspirationKnowledgeStore'
 import { InspirationWorkflowStore } from './inspirationWorkflowStore'
@@ -14,7 +15,7 @@ import { auditExternalAgentCompletion, agentStreamFailureMessage, buildWindowsEx
 import type { ProjectInfo } from '../shared/types'
 import { MODMIND_SOURCE_FINGERPRINT } from '../shared/sourceFingerprint'
 import { LiveConfiguration } from './liveConfiguration'
-import { WORKBENCH_SKILL_POLICY, workbenchSkillPrompt } from './workbenchSkillPolicy'
+import { WORKBENCH_REQUIRED_SKILL_RULES, WORKBENCH_SKILL_POLICY, workbenchSkillPrompt } from './workbenchSkillPolicy'
 import { createDraftProject, initializeDraftProject } from './draftProjectService'
 import * as webResearch from './webResearch'
 import { SoundLibraryService } from './soundLibraryService'
@@ -33,6 +34,38 @@ const bridges: ModMindBridge[] = []
 const children: ChildProcessWithoutNullStreams[] = []
 
 describe('MCP session capability discovery', () => {
+  it.each([false, true])('reads live workbench outcomes and evidence from inspiration through real MCP (standalone=%s)', async standalone => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-workbench-sync-mcp-')); temporaryRoots.push(root)
+    const project: ProjectInfo = { name: 'Sync', path: root, loader: 'fabric', minecraftVersion: '1.21.1', namespace: 'sync', createdAt: '' }
+    const service = new CreationFeedbackService(project)
+    await service.begin('coding-turn', '制作左键技能，保留声音', 'workbench')
+    const bridge = new ModMindBridge(project, { ...stubBridgeHandlers(project), creationContext: input => input.operation === 'read'
+      ? service.read(String(input.id), Number(input.start ?? 1), Number(input.count ?? 100)) : service.view() }, 'test', undefined, true)
+    bridges.push(bridge)
+    const { mcpConfigPath } = await bridge.start(); await bridge.writeMcpConfig(mcpConfigPath)
+    const config = JSON.parse(await fs.readFile(mcpConfigPath, 'utf8')).mcpServers.modmind
+    const child = spawn(config.command, standalone ? [path.resolve('modmind-mcp-open-source/src/mcp-server.mjs')] : config.args, {
+      env: { ...process.env, ...config.env, MODMIND_BRIDGE_CONFIG: path.join(path.dirname(mcpConfigPath), 'bridge.json') }, stdio: ['pipe', 'pipe', 'pipe']
+    }); children.push(child)
+    const listed = await rpc(child, { jsonrpc: '2.0', id: 1, method: 'tools/list' })
+    expect(JSON.stringify(listed)).toContain('modmind_creation_context')
+    const call = (id: number, args: object) => rpc(child, { jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'modmind_creation_context', arguments: args } })
+    const running = await call(2, { operation: 'state' })
+    expect(JSON.stringify(running)).not.toContain('"status":"completed"')
+    // The workbench completes after the inspiration bridge was already opened.
+    await service.finish('coding-turn', { status: 'completed', changedFiles: ['src/Skill.java'], buildVerified: true, runtimeVerified: false, warnings: ['等待游戏内验收'] }, '已实现技能并构建')
+    const result = await call(3, { operation: 'state' })
+    const text = JSON.stringify(result)
+    expect(text).toContain('已实现技能并构建')
+    const stored = JSON.parse((result.result as { content: Array<{ text: string }> }).content[0].text)
+    expect(stored.tasks[0].outcome).toMatchObject({ status: 'completed', buildVerified: true, runtimeVerified: false, changedFiles: ['src/Skill.java'] })
+    const evidence = await call(4, { operation: 'read', id: stored.tasks[0].requestEvidence, start: 1, count: 5 })
+    expect(JSON.stringify(evidence)).toContain('制作左键技能，保留声音')
+    const before = await fs.readFile(path.join(service.root, 'state.json'), 'utf8')
+    expect(JSON.stringify(await call(5, { operation: 'delivery', taskId: 'coding-turn', delivery: { status: 'complete', remaining: [], evidenceIds: [] } }))).toContain('只读')
+    expect(await fs.readFile(path.join(service.root, 'state.json'), 'utf8')).toBe(before)
+  })
+
   it.each([false, true])('queries bounded project diagnostics through real MCP (standalone=%s)', async standalone => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-diagnostic-mcp-')); temporaryRoots.push(root)
     const project: ProjectInfo = { name: 'Diagnostic', path: root, loader: 'fabric', minecraftVersion: '1.21.1', namespace: 'diagnostic', createdAt: '' }
@@ -555,6 +588,23 @@ describe('agent stream failure extraction', () => {
       expect(classifyAgentStreamFailure('429 Too Many Requests; stream disconnected', type).transient).toBe(false)
     }
   )
+  it('names an oversized prompt together with the capacity the provider stated', () => {
+    expect(classifyAgentStreamFailure("this model's maximum context length is 65536 tokens", { contextWindowExceeded: {} }))
+      .toMatchObject({ status: null, transient: false, kind: 'context-window' })
+    expect(classifyAgentStreamFailure('maximum context length is 65536 tokens').reason).toContain('65,536')
+    expect(classifyAgentStreamFailure('maximum context length is 65536 tokens').reason).toContain('上下文窗口')
+    expect(classifyAgentStreamFailure('prompt is too long for this model').reason).toContain('上下文窗口')
+    // Real managed Codex 0.154.0 wraps the provider body in a JSON string and
+    // only labels it "other", so the wording fallback is what catches it in production.
+    const forwarded = JSON.stringify({ error: { message: "this model's maximum context length is 65536 tokens", type: 'invalid_request_error', code: 'context_length_exceeded' } })
+    expect(classifyAgentStreamFailure(forwarded, 'other')).toMatchObject({ status: null, transient: false, kind: 'context-window' })
+    expect(classifyAgentStreamFailure(forwarded, 'other').reason).toContain('65,536')
+  })
+  it('keeps a plain rate limit away from the context-window path', () => {
+    expect(classifyAgentStreamFailure('429 Too Many Requests').kind).toBe('rate-limit')
+    expect(classifyAgentStreamFailure('too many tokens per minute', 'rateLimitExceeded').kind).toBe('rate-limit')
+  })
+
   it('falls back to message classification for unknown structured errors', () => {
     expect(classifyAgentStreamFailure('socket hang up', 'other').transient).toBe(true)
     expect(classifyAgentStreamFailure('503 Service Unavailable', { futureError: {} }).transient).toBe(true)
@@ -874,6 +924,7 @@ describe('ModMind external agent MCP bridge', () => {
       "    if (!line.trim()) continue",
       "    const request = JSON.parse(line); if (log) appendFileSync(log, JSON.stringify(request) + '\\n')",
       "    if (!request.method) continue",
+      "    if (request.method === 'turn/interrupt' && process.env.FAKE_IGNORE_SHUTDOWN) continue",
       "    if (request.method === 'turn/interrupt' && process.env.FAKE_REVIEW_HANG) { send({id:request.id,result:{}}); send({method:'turn/completed',params:{threadId:request.params.threadId,turn:{id:request.params.turnId,status:'interrupted'}}}); continue }",
       "    if (request.method === process.env.FAKE_REJECT_METHOD && request.params.threadId === (process.env.FAKE_REJECT_THREAD || 'broken-thread') && (!request.params.path || process.env.FAKE_REJECT_PATH)) { send({id:request.id,error:{code:-32600,message:process.env.FAKE_REJECT_MESSAGE}}); continue }",
       "    if (request.method === 'thread/start' && process.env.FAKE_START_ERROR) { send({id:request.id,error:{code:-32600,message:process.env.FAKE_START_ERROR}}); continue }",
@@ -902,7 +953,7 @@ describe('ModMind external agent MCP bridge', () => {
         : "      send({method:'item/agentMessage/delta',params:{threadId:request.params.threadId,turnId:'native-turn-new',itemId:'answer',delta:'完成'}}); send({method:'item/completed',params:{threadId:request.params.threadId,turnId:'native-turn-new',item:{type:'agentMessage',id:'answer',text:'完成'}}}); send({method:'turn/completed',params:{threadId:request.params.threadId,turn:{id:'native-turn-new',status:'completed',error:null}}}) }",
       "  }",
       "})",
-      "process.stdin.on('end', () => { if (process.env.FAKE_KEEP_STDIO) spawn(process.execPath,['-e','setTimeout(()=>{},4000)'],{stdio:'inherit'}).unref(); process.exit(0) })"
+      "process.stdin.on('end', () => { if (process.env.FAKE_IGNORE_SHUTDOWN) { setTimeout(() => process.exit(0), 9000); return } if (process.env.FAKE_KEEP_STDIO) spawn(process.execPath,['-e','setTimeout(()=>{},4000)'],{stdio:'inherit'}).unref(); process.exit(0) })"
     ].join('\n'), 'utf8')
     const executable = process.platform === 'win32' ? path.join(root, 'fake-app-server.cmd') : runner
     if (process.platform === 'win32') await fs.writeFile(executable, `@echo off\r\nnode "%~dp0fake-app-server.mjs" %*\r\n`, 'utf8')
@@ -1302,6 +1353,38 @@ describe('ModMind external agent MCP bridge', () => {
     expect(saved).toEqual(['thread-new:native-turn-new'])
   })
 
+  it('confirms a Codex stop while the native turn is queued for storage', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-stop-backlog-'))
+    temporaryRoots.push(root)
+    const project: ProjectInfo = { name: 'Stop backlog', path: root, loader: 'fabric', minecraftVersion: '1.21.1', namespace: 'stop_backlog', createdAt: '' }
+    const fake = await fakeAppServer(root, true)
+    const controller = new AbortController()
+    let releaseWrite!: () => void
+    const pendingWrite = new Promise<void>(resolve => { releaseWrite = resolve })
+    const saved = vi.fn()
+    const stopped = vi.fn()
+    const run = runExternalAgent({
+      kind: 'codex', executable: fake.executable, forceCodexAppServer: true, project, prompt: 'Stop this turn',
+      env: { FAKE_APP_SERVER_LOG: fake.log }, signal: controller.signal,
+      onNativeTurn: async (session, turn) => {
+        controller.abort()
+        await pendingWrite
+        saved(session, turn)
+      },
+      onOutput: () => undefined, onProgress: () => undefined, bridge: stubBridgeHandlers(project)
+    }).then(() => stopped('completed'), error => stopped(error.name))
+    try {
+      await vi.waitFor(() => expect(stopped).toHaveBeenCalledWith('AbortError'), { timeout: 3_000 })
+      const requests = (await fs.readFile(fake.log, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      expect(requests.find(request => request.method === 'turn/interrupt')?.params).toEqual({ threadId: 'thread-new', turnId: 'native-turn-new' })
+      expect(saved).not.toHaveBeenCalled()
+    } finally {
+      releaseWrite()
+      await run
+    }
+    expect(saved).toHaveBeenCalledExactlyOnceWith('thread-new', 'native-turn-new')
+  })
+
   it('retains the native turn when completion has no answer', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-empty-turn-'))
     temporaryRoots.push(root)
@@ -1508,6 +1591,7 @@ describe('ModMind external agent MCP bridge', () => {
       expect(audits).toEqual(['retry', 'complete'])
       const requests = (await fs.readFile(fake.log, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
       expect(requests.filter(request => request.method === 'turn/start')).toHaveLength(2)
+      expect(requests.filter(request => request.method === 'turn/start')[1].params.input[0].text).toContain(WORKBENCH_REQUIRED_SKILL_RULES)
       expect(requests.find(request => request.method === 'thread/resume')?.params.threadId).toBe('thread-new')
     }
   )
@@ -1913,6 +1997,43 @@ describe('ModMind external agent MCP bridge', () => {
     expect(requests).toContain('"method":"turn/interrupt"')
   })
 
+  it('stops an unresponsive Codex turn after the first process termination fails', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-stop-retry-')); temporaryRoots.push(root)
+    const project: ProjectInfo = { name: 'Stop', path: root, loader: 'fabric', minecraftVersion: '1.21.1', namespace: 'stop_retry', createdAt: '' }
+    const fake = await fakeAppServer(root, true)
+    const controller = new AbortController()
+    const terminate = vi.spyOn(processTree, 'terminateProcessTree').mockRejectedValueOnce(new Error('fixture termination failure'))
+    try {
+      const started = Date.now()
+      await expect(runExternalAgent({ kind: 'codex', executable: fake.executable, forceCodexAppServer: true,
+        project, prompt: 'Stop this turn', signal: controller.signal, persistentRetry: true,
+        env: { FAKE_APP_SERVER_LOG: fake.log, FAKE_TURN_EVENTS: '[]', FAKE_IGNORE_SHUTDOWN: '1' },
+        onStarted: () => controller.abort(), onOutput: vi.fn(), onProgress: vi.fn(), bridge: stubBridgeHandlers(project)
+      })).rejects.toMatchObject({ name: 'AbortError' })
+      expect(terminate).toHaveBeenCalledTimes(2)
+      expect(Date.now() - started).toBeLessThan(8_000)
+      const requests = (await fs.readFile(fake.log, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      expect(requests.filter(request => request.method === 'turn/interrupt')).toHaveLength(1)
+      expect(requests.filter(request => request.method === 'turn/start')).toHaveLength(1)
+    } finally { terminate.mockRestore() }
+  }, 15_000)
+
+  it('interrupts Codex even if another abort listener stops event propagation', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-stop-listener-')); temporaryRoots.push(root)
+    const project: ProjectInfo = { name: 'Stop', path: root, loader: 'fabric', minecraftVersion: '1.21.1', namespace: 'stop_listener', createdAt: '' }
+    const fake = await fakeAppServer(root, true)
+    const controller = new AbortController()
+    controller.signal.addEventListener('abort', event => event.stopImmediatePropagation(), { once: true })
+    await expect(runExternalAgent({ kind: 'codex', executable: fake.executable, forceCodexAppServer: true,
+      project, prompt: 'Stop this turn', signal: controller.signal,
+      env: { FAKE_APP_SERVER_LOG: fake.log, FAKE_TURN_EVENTS: JSON.stringify([
+        { delayMs: 1_500, method: 'turn/completed', params: { threadId: 'thread-new', turn: { id: 'native-turn-new', status: 'interrupted' } } }
+      ]) },
+      onStarted: () => controller.abort(), onOutput: vi.fn(), onProgress: vi.fn(), bridge: stubBridgeHandlers(project)
+    })).rejects.toMatchObject({ name: 'AbortError' })
+    expect(await fs.readFile(fake.log, 'utf8')).toContain('"method":"turn/interrupt"')
+  })
+
   it('passes a per-run Codex reasoning effort without changing global configuration', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-run-effort-'))
     temporaryRoots.push(root)
@@ -1963,7 +2084,8 @@ describe('ModMind external agent MCP bridge', () => {
       "function finish() { if (done) return; done = true;",
       "const prompt = input;",
       `const skillBody = fs.readFileSync(${JSON.stringify(path.join(skillsDirectory, 'minecraft-build-repair', 'SKILL.md'))}, 'utf8');`,
-      `fs.writeFileSync(${JSON.stringify(receivedFile)}, JSON.stringify({prompt, skillBody, args: process.argv.slice(2)}));`,
+      `const agents = fs.readFileSync(${JSON.stringify(path.join(path.dirname(skillsDirectory), 'AGENTS.md'))}, 'utf8');`,
+      `fs.writeFileSync(${JSON.stringify(receivedFile)}, JSON.stringify({prompt, skillBody, agents, args: process.argv.slice(2)}));`,
       "console.log(JSON.stringify({type:'item.completed',item:{type:'agent_message',text:'完成'}}));",
       "console.log(JSON.stringify({type:'turn.completed'}));",
       "process.exit(0); }",
@@ -1983,10 +2105,13 @@ describe('ModMind external agent MCP bridge', () => {
       signal: new AbortController().signal, onOutput: () => undefined, onProgress: () => undefined,
       bridge: stubBridgeHandlers(project)
     })
-    const received = JSON.parse(await fs.readFile(receivedFile, 'utf8')) as {prompt: string; skillBody: string; args: string[]}
+    const received = JSON.parse(await fs.readFile(receivedFile, 'utf8')) as {prompt: string; skillBody: string; agents: string; args: string[]}
     expect(received.prompt).toContain('谢谢')
     expect(received.prompt).not.toContain('SKILL_BODY_MUST_STAY_ON_DISK')
     expect(received.skillBody).toBe('SKILL_BODY_MUST_STAY_ON_DISK')
+    expect(received.agents).toContain(WORKBENCH_REQUIRED_SKILL_RULES)
+    expect(received.agents).toContain('- minecraft-build-repair：')
+    expect(received.agents).not.toContain('SKILL_BODY_MUST_STAY_ON_DISK')
     const identity = JSON.parse(received.args.find(arg => arg.startsWith('developer_instructions='))!.slice('developer_instructions='.length))
     expect(identity).toContain(`我是 ModMind ${mode === 'read-only' ? '灵感台' : '工作台'}，基于 Codex`)
     expect(identity).toContain('Do not preface ordinary identity/model answers with internal attribution')
@@ -1994,6 +2119,7 @@ describe('ModMind external agent MCP bridge', () => {
       expect(received.prompt).not.toContain(WORKBENCH_SKILL_POLICY)
       expect(received.prompt).toContain('Internet research is available through modmind_web_search and modmind_web_read')
     } else {
+      expect(received.prompt).toContain(WORKBENCH_REQUIRED_SKILL_RULES)
       expect(received.prompt.split(workbenchSkillPrompt(skillsDirectory, project))).toHaveLength(2)
       expect(received.prompt).toContain(skillsDirectory.replaceAll('\\', '/'))
     }

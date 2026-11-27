@@ -1,13 +1,18 @@
 import path from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { promises as fs } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
 import type { ProjectInfo } from '../shared/types'
 import type { LocalServerEvent, LocalServerOperationProgress, LocalServerState } from '../shared/minecraft'
-import { buildServerPack, installServerRuntime, readExistingServerPack } from './serverPackService'
+import { buildServerPack, readExistingServerPack, stageModTestServer } from './serverPackService'
+import { installCachedServerRuntime } from './serverFixtureRuntime'
 import { ServerProcess, type ServerProcessOptions } from './serverVerificationService'
 import type { ServerScenarioStep, ServerScenarioResult } from './serverVerificationService'
-import { configureLocalServer, deployServerInstance, preserveLegacyServerInstance } from './serverInstance'
+import { commitDirectory, configureLocalServer, deployServerInstance, preserveLegacyServerInstance } from './serverInstance'
 import { preparePluginServer } from './serverCoreService'
-import { throwIfAborted } from './asyncControl'
+import { throwIfAborted, waitForCondition } from './asyncControl'
+import { configuredMinecraftLoader } from './minecraftLoaderVersion'
+import { isJavaLoader } from '../shared/projectPlatform'
+import { assertContentTarget } from './contentInstallTransaction'
 
 export interface LocalServerStartOptions {
   port?: number
@@ -20,6 +25,8 @@ export interface LocalServerManagerOptions {
   getProject: () => ProjectInfo | null
   getJavaPath: (project?: ProjectInfo, major?: number) => Promise<string>
   cacheDirectory?: string
+  runtimeCacheDirectory?: string
+  prepareModClient?: (project: ProjectInfo, destination: string, signal: AbortSignal) => Promise<string>
   buildPlugin?: (project: ProjectInfo, signal: AbortSignal) => Promise<unknown>
   onState: (state: LocalServerState) => void
   onEvent: (event: LocalServerEvent) => void
@@ -104,6 +111,49 @@ export class LocalServerManager {
     return this.process.runScenario(steps, signal)
   }
 
+  playerJoinCursor(sessionId: string): number {
+    if (this.state.sessionId !== sessionId || !this.process?.isRunning()) throw new Error('本机测试服已停止或更换')
+    return this.process.outputCursor
+  }
+
+  modClientSnapshot(sessionId: string): string {
+    if (!this.state.running || !this.state.projectPath || this.state.sessionId !== sessionId) throw new Error('本机测试服已停止或更换')
+    return path.join(this.state.projectPath, '.modmind/server/mod-client')
+  }
+
+  private async prepareModServer(project: ProjectInfo, signal: AbortSignal) {
+    if (!this.options.prepareModClient) throw new Error('测试服务缺少项目 Mod 构建入口')
+    project.loaderVersion = await configuredMinecraftLoader(project)
+    if (!project.loaderVersion) throw new Error('请在项目中配置 Loader 版本后启动测试服')
+    this.update({ loaderVersion: project.loaderVersion })
+    const serverRoot = path.join(project.path, '.modmind/server')
+    const target = createHash('sha256').update(JSON.stringify([project.minecraftVersion, project.loader, project.loaderVersion])).digest('hex').slice(0, 16)
+    const instanceRoot = path.join(serverRoot, 'instances', 'mod-' + target)
+    await assertContentTarget(project.path, instanceRoot)
+    await fs.mkdir(serverRoot, { recursive: true })
+    const client = await fs.mkdtemp(path.join(serverRoot, 'mod-client-'))
+    try {
+      const artifact = await this.options.prepareModClient(project, client, signal)
+      const stage = path.join(client, 'server-pack')
+      const built = await stageModTestServer(project, stage, artifact, client, signal)
+      await deployServerInstance(stage, instanceRoot, signal)
+      await fs.rm(stage, { recursive: true, force: true })
+      throwIfAborted(signal)
+      await commitDirectory(client, path.join(serverRoot, 'mod-client'))
+      if (built.skippedClientMods.length) this.capture('仅在客户端加载：' + built.skippedClientMods.join(', '))
+      return { ...built, root: instanceRoot, manifestPath: path.join(instanceRoot, 'modmind.server.json') }
+    } finally { await fs.rm(client, { recursive: true, force: true }) }
+  }
+
+  async waitForTestPlayer(username: string, sessionId: string, signal: AbortSignal, after: number): Promise<void> {
+    const joined = await waitForCondition(() => {
+      throwIfAborted(signal)
+      if (this.state.sessionId !== sessionId || !this.process?.isRunning()) throw new Error('本机测试服已停止或更换')
+      return this.process.hasPlayerJoinAfter(username, after)
+    }, 90_000, 250)
+    if (!joined) throw new Error(`未在本次连接的服务端日志中看到 ${username} 加入，请检查客户端与服务端日志`)
+  }
+
   recordOperation(message: string, level: LocalServerEvent['level'] = 'info', logPath?: string): void {
     if (logPath) this.state = { ...this.state, logPath }
     this.capture(message, level)
@@ -140,7 +190,7 @@ export class LocalServerManager {
   }
 
   private async startInternal(options: LocalServerStartOptions, signal: AbortSignal, beforeStart?: (signal: AbortSignal) => Promise<void>): Promise<LocalServerState> {
-    const project = this.requireProject()
+    const project = { ...this.requireProject() }
     if (this.process?.isRunning()) throw new Error('本机服务端已经在运行')
     let port = validPort(options.port)
     const root = path.join(project.path, dataDirectory(project), 'server-pack')
@@ -158,20 +208,24 @@ export class LocalServerManager {
           await configureLocalServer(pack.root, port, false, true)
         }
       } else {
-        await preserveLegacyServerInstance(project.path, root)
         // Client access already includes EULA acceptance; keep an explicit false override.
         const acceptEula = options.acceptEula !== false
-        const built = (options.localPlayerTest ? null : await readExistingServerPack(project, root)) ?? await buildServerPack(project, { outputDirectory: root, port, acceptEula, onlineMode: options.onlineMode === true })
+        if ((project.kind ?? 'mod') === 'mod') {
+          pack = await this.prepareModServer(project, signal)
+        } else {
+          const instanceRoot = path.join(project.path, '.modmind/server/instances/modpack')
+          await preserveLegacyServerInstance(project.path, root)
+          const built = (options.localPlayerTest ? null : await readExistingServerPack(project, root)) ?? await buildServerPack(project, { outputDirectory: root, port, acceptEula, onlineMode: options.onlineMode === true })
+          const deployment = await deployServerInstance(built.root, instanceRoot, signal)
+          if (deployment.conflicts.length) this.capture(`保留本地配置：${deployment.conflicts.join(', ')}`, 'warning')
+          pack = { ...built, root: instanceRoot, manifestPath: path.join(instanceRoot, 'modmind.server.json') }
+        }
         throwIfAborted(signal)
-        const instanceRoot = path.join(project.path, '.modmind/server/instances/modpack')
-        const deployment = await deployServerInstance(built.root, instanceRoot, signal)
-        if (deployment.conflicts.length) this.capture(`保留本地配置：${deployment.conflicts.join(', ')}`, 'warning')
-        pack = { ...built, root: instanceRoot, manifestPath: path.join(instanceRoot, 'modmind.server.json') }
         await configureLocalServer(pack.root, port, options.onlineMode === true, acceptEula)
         this.update({ stage: 'installing', message: '正在准备匹配版本的服务端运行时' })
         const javaPath = await this.getJavaPath(project)
         throwIfAborted(signal)
-        runtime = await installServerRuntime({ serverPack: pack, javaPath, signal, onDownloadProgress: ({ downloaded, total, source }) => this.setOperationProgress({ message: `正在下载 ${source.label}`, downloaded, total, fraction: total ? downloaded / total : undefined }) }, project)
+        runtime = await installCachedServerRuntime(this.options.runtimeCacheDirectory, { serverPack: pack, javaPath, signal, onDownloadProgress: ({ downloaded, total, source }) => this.setOperationProgress({ message: `正在下载 ${source.label}`, downloaded, total, fraction: total ? downloaded / total : undefined }) }, project)
       }
       throwIfAborted(signal)
       await beforeStart?.(signal)
@@ -246,8 +300,8 @@ export class LocalServerManager {
 
   private requireProject(): ProjectInfo {
     const project = this.getProject()
-    if (!project || !['modpack', 'server-plugin'].includes(project.kind ?? '')) throw new Error('本机服务端需要整合包或服务端插件项目')
-    if (project.kind === 'modpack' && !['fabric', 'quilt', 'forge', 'neoforge'].includes(project.loader)) throw new Error('当前整合包 Loader 不支持本机服务端')
+    if (!project || !['mod', 'modpack', 'server-plugin'].includes(project.kind ?? 'mod')) throw new Error('本机服务端需要 Java Mod、整合包或服务端插件项目')
+    if (project.kind !== 'server-plugin' && !isJavaLoader(project.loader)) throw new Error('当前 Loader 没有匹配的独立服务端安装器')
     return project
   }
 

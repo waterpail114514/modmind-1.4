@@ -32,6 +32,13 @@ function boolean(value: unknown, fallback: boolean, label: string): boolean {
   return value
 }
 
+export function checkReferenceBudget(images: readonly unknown[]): void {
+  if (images.length > 16) throw new Error('每次最多使用 16 张参考图')
+  // Leave room for the prompt and IPC envelope inside the host's 32 MiB limit.
+  const size = images.reduce<number>((total, image) => total + (typeof image === 'string' ? image.length : 0), 0)
+  if (size > 31 * 1024 * 1024) throw new Error('参考图总大小超过传输上限，请压缩图片或减少张数')
+}
+
 /** Validate in both workflow preflight and service entry, before any paid work. */
 export function normalizeImageReference(input: unknown): string {
   const value = text(input, '参考图')
@@ -59,6 +66,7 @@ export function normalizeImageGenerationRequest(input: unknown, source: ImageStu
   const singleReference = text(value.referenceImage, '参考图')
   const referenceImage = singleReference ? normalizeImageReference(singleReference) : ''
   if (value.referenceImages !== undefined && (!Array.isArray(value.referenceImages) || !value.referenceImages.length)) throw new Error('参考图列表必须是非空数组')
+  checkReferenceBudget([...(referenceImage ? [referenceImage] : []), ...(Array.isArray(value.referenceImages) ? value.referenceImages : [])])
   const referenceImages = (value.referenceImages as unknown[] | undefined)?.map(normalizeImageReference)
   if (preset?.requiresReference && !referenceImage && !referenceImages?.length) throw new Error(`“${preset.label}”需要参考图`)
   const model = text(value.model, '图片模型')

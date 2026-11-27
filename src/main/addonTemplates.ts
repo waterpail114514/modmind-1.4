@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import type { ProjectInfo } from '../shared/types'
 import { CURRENT_PROJECT_VERSION } from './projectVersion'
 import { officialTemplateSources } from './loaderCompatibility'
+import { bedrockTargets, neteaseTargets } from '../shared/addonTargets'
 import { projectLangValue } from '../shared/projectName'
 
 function uuid(seed: string): string {
@@ -19,12 +20,13 @@ function engineVersion(version: string): number[] {
 }
 
 function manifestHeader(project: ProjectInfo, kind: string): Record<string, unknown> {
+  const minimum = project.loader === 'bedrock' ? project.minecraftVersion : neteaseTargets.find(target => target.sdk === project.minecraftVersion)?.engine ?? '1.21.0'
   return {
     name: `${project.name} ${kind}`,
     description: `Created with ModMind for ${project.loader}`,
     uuid: uuid(`${project.namespace}:${project.loader}:${kind}:header`),
     version: [0, 1, 0],
-    min_engine_version: project.loader === 'bedrock' ? engineVersion(project.minecraftVersion) : [1, 21, 0]
+    min_engine_version: engineVersion(minimum)
   }
 }
 
@@ -108,7 +110,7 @@ console.log('Built ' + addon)
 export function bedrockTemplateFiles(project: ProjectInfo, includeStarter: boolean): Record<string, string> {
   const behaviorHeader = manifestHeader(project, 'Behavior Pack')
   const resourceHeader = manifestHeader(project, 'Resource Pack')
-  const apiVersion = project.apiVersion || '2.9.0'
+  const apiVersion = project.apiVersion || bedrockTargets.find(target => target.engine === project.minecraftVersion)?.api || '2.9.0'
   const mainScript = `import { system, world } from '@minecraft/server'\n\nsystem.run(() => {\n  world.sendMessage(${JSON.stringify(`[ModMind] ${project.name} loaded`)})\n})\n`
   const files: Record<string, string> = {
     'modmind.project.json': JSON.stringify({ ...project, projectVersion: CURRENT_PROJECT_VERSION }, null, 2),

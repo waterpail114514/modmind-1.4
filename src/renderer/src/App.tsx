@@ -1,3 +1,7 @@
+import { AccountAvatar } from './components/AccountAvatar'
+import { useAccountProfile } from './useAccountProfile'
+import type { AccountProfile } from '../../shared/accountProfile'
+import { formatQuotaCredits } from '../../shared/quotaCredits'
 import BackgroundGamePanel from './components/BackgroundGamePanel'
 import DiagnosticOptions from './components/DiagnosticOptions'
 import { recordUiContentDiagnostic, recordUiDiagnostic } from './lib/diagnosticUi'
@@ -27,6 +31,7 @@ import { readWorkbenchFeatureSelection, type WorkbenchFeatures } from '../../sha
 import { reportClientFailure } from './lib/clientFailure'
 import { useAppLoading, waitForAppLoadingCover } from './useAppLoading'
 import { BudgetedCache, RebuildableStateCache } from './lib/budgetedCache'
+import { cloneDiagnosticDom } from './lib/diagnosticDom'
 import { readConversationHistory, readWorkbenchHistoryWindow } from './conversationHistory'
 import { joinHistorySegments, type HistorySegment } from './historyWindow'
 import { trimInspirationHistories } from './inspirationHistoryCache'
@@ -54,14 +59,16 @@ import { buildNavigationDefinitions } from './navigationDefinitions'
 import AppMaintenanceSettings from './components/AppMaintenanceSettings'
 import ContributionSettings from './components/ContributionSettings'
 import AppChangelogDialog from './components/AppChangelogDialog'
-import type { AppChangelogSnapshot } from '../../shared/appChangelog'
+import type { AppChangelogSnapshot, AppChangelogTarget } from '../../shared/appChangelog'
+import { appChangelogSettingsTargets } from './settingsDefinitions'
 import AboutAuthors from './components/AboutAuthors'
 import ModelContextSetting from './components/ModelContextSetting'
 import ReasoningControl from './components/ReasoningControl'
 import ReasoningEffortSettings from './components/ReasoningEffortSettings'
 import { DEFAULT_CODEX_REASONING_EFFORTS, selectedReasoningEfforts } from '../../shared/modelReasoning'
 import ComposerAiControl from './components/ComposerAiControl'
-import { useSurfaceAiSelection } from './useSurfaceAiSelection'
+import { useLiveAiSelection } from './useLiveAiSelection'
+import { useSurfaceAiSelection, resetSurfaceAiSelections } from './useSurfaceAiSelection'
 import { defaultAiSelection } from '../../shared/aiSelection'
 import MoreActions from './components/MoreActions'
 import { normalizeAppearance } from '../../shared/appTheme'
@@ -123,7 +130,10 @@ import {
   UserRound,
   WandSparkles,
   X,
-  Zap
+  Zap,
+  Plug,
+  CheckCircle2,
+  XCircle
 } from 'lucide-react'
 import type {
   ModMindApi,
@@ -167,7 +177,9 @@ import type {
   McpBridgeState,
   DiagnosticPageSnapshot,
   SidebarViewId,
-  DetachedWindowTarget
+  DetachedWindowTarget,
+  CodexProfileSummary,
+  CodexConnectionTestResult
 } from '../../shared/types'
 import type { MappingClassDetail, MappingClassResult } from '../../shared/mappings'
 import { decompileTargetPlatforms, type DecompilePlatform, type DecompileInspectResult, type DecompileProgressEvent } from '../../shared/decompile'
@@ -493,11 +505,7 @@ function formatTime(value: string): string {
   return new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit' }).format(new Date(value))
 }
 
-function formatBalanceCents(value?: string): string {
-  if (!value || !/^\d+$/.test(value)) return '—'
-  const cents = BigInt(value)
-  return `¥${cents / 100n}.${String(cents % 100n).padStart(2, '0')}`
-}
+const formatBalanceCents = formatQuotaCredits
 
 const EXTERNAL_AGENT_OPTIONS: Array<{kind: ExternalAgentKind; label: string; detail: string; managedService: boolean}> = [
   {kind: 'codex', label: 'Codex', detail: '使用 ModMind 托管的稳定版 Codex；需要时可在此配置中转服务', managedService: true},
@@ -1133,6 +1141,7 @@ export function InspirationWorkspace({ project, visible, uiMode, deviceState, co
   const [independentModels, setIndependentModels] = useState<{ backend: string; models: AiModelInfo[] }>({ backend: '', models: [] })
   const aiModels = independentModels.backend === aiSelection.backend ? independentModels.models : aiSelection.backend === 'quota' ? defaultModels : []
   const [aiScanMessage, setAiScanMessage] = useState('')
+  useLiveAiSelection(aiSelection, project.path, 'inspiration', activeConversationId, setAiScanMessage)
   const scanInspirationAi = async (): Promise<void> => {
     if (!window.modmind.inspiration?.listModels) return
     const backend = aiSelection.backend
@@ -1393,7 +1402,7 @@ export function InspirationWorkspace({ project, visible, uiMode, deviceState, co
       if (event.terminal === true && (event.kind === 'warning' || event.kind === 'error')) {
         updateConversationMessages(conversationId, current => settleInspirationFailure(current, sessionId, event.content).map(message =>
           message.sessionId === sessionId && message.isFinal && message.content === event.content
-            ? { ...message, notice: event.notice, status: event.kind === 'error' ? 'error' : event.notice?.key === 'context-stall' ? 'warning' : 'cancelled' }
+            ? { ...message, notice: event.notice, status: event.kind === 'error' ? 'error' : ['context-stall', 'quota-charge-anomaly'].includes(event.notice?.key ?? '') ? 'warning' : 'cancelled' }
             : message))
         return
       }
@@ -1761,7 +1770,7 @@ export function InspirationWorkspace({ project, visible, uiMode, deviceState, co
           {!hydrated && !historyLoadError ? <div className="inspiration-persistence-warning" role="status">正在读取对话<button type="button" onClick={() => historyCancelRef.current()}>取消</button></div> : null}
           {visibleInspirationRows.length ? <ConversationTimeline key={`${project.path}:${activeConversationId}`} surface="inspiration" projectPath={project.path} rows={visibleInspirationRows} isUserRow={row => row.kind === 'message' && row.message.role === 'user'} footer={busy ? <div className="inspiration-thinking-status" role="status"><span>灵感台处理中</span><time>{thinkingSeconds}s</time></div> : null} renderRow={(row) => {
               if (row.kind === 'tool-group') return <AgentActivityList items={inspirationActivityRows(row.items)} key={row.id} />
-              if (row.kind === 'reasoning') return <AgentReasoning reasoning={row.message.reasoning} running={busy && row.message.status === 'streaming'} expandWhileRunning />
+              if (row.kind === 'reasoning') return <AgentReasoning reasoning={row.message.reasoning} running={busy && row.message.status === 'streaming'} startedAt={row.message.time} expandWhileRunning />
               const { message } = row
               const retryPrompt = message.role === 'assistant' && (message.status === 'error' || message.status === 'cancelled' || message.status === 'warning')
                 ? messages.slice(0, row.index).reverse().find((candidate) => candidate.role === 'user')?.content.replace(/\n\n已附 \d+ 个文件$/, '')
@@ -1793,7 +1802,7 @@ export function InspirationWorkspace({ project, visible, uiMode, deviceState, co
           <div className={`inspiration-composer ai-attachment-dropzone${attachmentInput.dragging ? ' is-dragging' : ''}`} {...attachmentInput.handlers}>
             {attachmentInput.dragging ? <div className="ai-attachment-drop-hint" role="status">松开即可添加文件、图片或文件夹</div> : null}
             <textarea value={draft} disabled={busy || historyBusy || !hydrated} onChange={(event) => setDraft(event.target.value)} onKeyDown={(event) => { if (event.nativeEvent.isComposing || event.keyCode === 229) return; if (event.key === 'Enter' && !(event.shiftKey || event.ctrlKey || event.metaKey)) { event.preventDefault(); void send() } }} aria-label="灵感提问" placeholder="一个念头、一个问题，都可以从这里开始…" />
-             <div className="inspiration-composer-actions"><InspirationFeatureControls value={features} disabled={busy || historyBusy || !hydrated || !visible} onChange={changeFeatures} /><button className="inspiration-knowledge-button" type="button" disabled={busy || !knowledgeReady} onClick={() => setKnowledgeDialog({})}>项目知识{notes.length ? ` · ${notes.length}` : ''}</button><AiAttachmentPicker attachments={attachments} onChange={setAttachments} disabled={busy || historyBusy || !hydrated} controller={attachmentInput} /><div className="inspiration-ai-actions"><ComposerAiControl backend={aiSelection.backend} model={aiSelection.model} effort={aiSelection.reasoningLevel} models={aiModels} allowedEfforts={aiAllowedEfforts} disabled={busy || historyBusy} onReset={() => setAiOverride(undefined)} onModelChange={model => setAiOverride({ ...aiSelection, model, reasoningLevel: 'auto' })} onEffortChange={reasoningLevel => setAiOverride({ ...aiSelection, reasoningLevel })} onRefresh={() => void scanInspirationAi()} /><ContextUsage usage={inspirationUsage} />
+             <div className="inspiration-composer-actions"><InspirationFeatureControls value={features} disabled={busy || historyBusy || !hydrated || !visible} onChange={changeFeatures} /><button className="inspiration-knowledge-button" type="button" disabled={busy || !knowledgeReady} onClick={() => setKnowledgeDialog({})}>项目知识{notes.length ? ` · ${notes.length}` : ''}</button><AiAttachmentPicker attachments={attachments} onChange={setAttachments} disabled={busy || historyBusy || !hydrated} controller={attachmentInput} /><div className="inspiration-ai-actions"><ComposerAiControl backend={aiSelection.backend} model={aiSelection.model} effort={aiSelection.reasoningLevel} models={aiModels} allowedEfforts={aiAllowedEfforts} disabled={historyBusy} onReset={() => setAiOverride(undefined)} onModelChange={model => setAiOverride({ ...aiSelection, model, reasoningLevel: 'auto' })} onEffortChange={reasoningLevel => setAiOverride({ ...aiSelection, reasoningLevel })} onRefresh={() => void scanInspirationAi()} /><ContextUsage usage={inspirationUsage} />
               <button
                 type="button"
                 className={`agent-send-button${busy ? ' stop' : ''}`}
@@ -1927,6 +1936,7 @@ function CreateProjectDialog({ onClose, onCreated }: { onClose: () => void; onCr
 }
 
 type DeviceAccountDialogProps = {
+  profile: AccountProfile | null
   state: DeviceConnectionState
   remoteState: RemoteConnectionState
   busy: boolean
@@ -1940,7 +1950,7 @@ type DeviceAccountDialogProps = {
   onRemoteToggle: () => void
 }
 
-function DeviceAccountDialog({ state, remoteState, busy, remoteBusy, onClose, onAuthorize, onCancel, onDisconnect, onRefresh, onOpenSite, onRemoteToggle }: DeviceAccountDialogProps): React.JSX.Element {
+function DeviceAccountDialog({ state, profile, remoteState, busy, remoteBusy, onClose, onAuthorize, onCancel, onDisconnect, onRefresh, onOpenSite, onRemoteToggle }: DeviceAccountDialogProps): React.JSX.Element {
   const balance = formatBalanceCents(state.balanceCents)
   return (
     <div className="modal-backdrop" role="presentation" onMouseDown={onClose}>
@@ -1948,7 +1958,7 @@ function DeviceAccountDialog({ state, remoteState, busy, remoteBusy, onClose, on
         <div className="dialog-header"><div><h2 id="device-account-title">ModMind 设备连接</h2></div><button className="icon-button" type="button" title="关闭" onClick={onClose}><X size={17} /></button></div>
         {state.status === 'connected' ? (
           <>
-            <div className="hosted-dialog-profile"><span className="hosted-account-avatar"><UserRound size={16} /></span><div><strong>{state.username ?? '已连接账号'}</strong><small>{state.provider === 'custom' ? '自定义 API 已连接' : state.keyStatus === 'FROZEN' ? (state.frozenReason ?? 'Key 已冻结') : '设备已安全连接'}</small></div><button className="text-button" type="button" disabled={busy} onClick={onDisconnect}>断开设备</button></div>
+            <div className="hosted-dialog-profile"><AccountAvatar profile={profile ?? state} name={profile?.username ?? state.username} /><div><strong>{profile?.username ?? state.username ?? '已连接账号'}</strong><small>{state.provider === 'custom' ? '自定义 API 已连接' : state.keyStatus === 'FROZEN' ? (state.frozenReason ?? 'Key 已冻结') : '设备已安全连接'}</small></div><button className="text-button" type="button" disabled={busy} onClick={onDisconnect}>断开设备</button></div>
             {state.provider === 'custom' ? <div className="hosted-dialog-balance custom-provider-summary"><span>当前供应商</span><div><strong title={state.providerId}>{state.providerId}</strong><small title={state.model}>{state.model}</small></div></div> : <div className="hosted-dialog-balance"><span>站内余额</span><div><strong>{balance}</strong></div></div>}
             {state.provider !== 'custom' ? <div className="hosted-dialog-balance"><span className="remote-workbench-label">远程工作台<small className="remote-workbench-beta">beta</small></span><div><strong>{remoteState.status === 'ready' ? '在线' : remoteState.status === 'connecting' || remoteState.status === 'authenticating' || remoteState.status === 'backoff' ? '连接中' : remoteState.status === 'error' ? '不可用' : '未启动'}</strong><button className={`remote-toggle-button${remoteState.enabled ? ' stop' : ''}`} type="button" disabled={busy || remoteBusy} onClick={onRemoteToggle}>{remoteBusy ? <LoaderCircle className="spin" size={12} /> : remoteState.enabled ? <Square size={11} fill="currentColor" /> : <Play size={12} />}{remoteBusy ? '处理中' : remoteState.enabled ? '断开' : '开启'}</button></div></div> : null}
             <div className="dialog-footer">{state.provider !== 'custom' ? <button className="secondary-button" type="button" disabled={busy} onClick={onRefresh}><RotateCcw size={15} />刷新用量</button> : null}<button className="primary-button" type="button" disabled={busy} onClick={onOpenSite}><ExternalLink size={15} />前往网站</button></div>
@@ -2032,6 +2042,8 @@ export default function App(): React.JSX.Element {
     return () => document.removeEventListener('keydown', onKeyDown)
   }, [appDialogRequest, resolveAppDialog])
   const [settingsInitialSection, setSettingsInitialSection] = useState('')
+  const [settingsInitialTarget, setSettingsInitialTarget] = useState('')
+  const [settingsNavigationKey, setSettingsNavigationKey] = useState(0)
   const [view, setView] = useState<ViewId>(initialDetachedView ?? 'workspace')
   const currentViewRef = useRef(view)
   currentViewRef.current = view
@@ -2060,6 +2072,7 @@ export default function App(): React.JSX.Element {
   })
   const uiModeRef = useRef<UiMode>(uiMode)
   uiModeRef.current = uiMode
+  const [itemSelection, setItemSelection] = useState<{ path: string; id: string } | null>(null)
   const [project, setProjectState] = useState<ProjectInfo | null>(null)
   const [bootstrapping, setBootstrapping] = useState(true)
   const bootstrappingRef = useRef(bootstrapping)
@@ -2315,6 +2328,7 @@ export default function App(): React.JSX.Element {
   const [migrationPreview, setMigrationPreview] = useState<ProjectMigrationPreview | null>(null)
   const [migrationBusy, setMigrationBusy] = useState(false)
   const [settings, setSettings] = useState<AgentSettings>(initialSettings)
+  const [changelogSettingsReady, setChangelogSettingsReady] = useState(false)
   const [workbenchFeatures, setWorkbenchFeatures] = useState<WorkbenchFeatures>(() => {
     try { return readWorkbenchFeatureSelection(localStorage.getItem('modmind.workbenchFeatures')) }
     catch { return readWorkbenchFeatureSelection(null) }
@@ -2423,9 +2437,8 @@ export default function App(): React.JSX.Element {
 
   const capturePageSnapshot = (): DiagnosticPageSnapshot | null => {
     if (typeof document === 'undefined' || !document.documentElement) return null
-    const root = document.documentElement.cloneNode(true) as HTMLElement
-    root.querySelectorAll('script').forEach((script) => script.remove())
-    const originalControls = Array.from(document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select'))
+    const root = cloneDiagnosticDom(document.documentElement)
+    const originalControls = Array.from(document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select')).filter(control => !control.closest('.keep-alive-route[hidden]'))
     const clonedControls = Array.from(root.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>('input, textarea, select'))
     originalControls.forEach((original, index) => {
       const clone = clonedControls[index]
@@ -2461,13 +2474,15 @@ export default function App(): React.JSX.Element {
         appearance: { darkMode: settings.darkMode, themePreset: settings.themePreset },
         media: Array.from(document.querySelectorAll<HTMLMediaElement>('audio,video')).slice(0, 20).map(element => ({ currentTime: element.currentTime, duration: Number.isFinite(element.duration) ? element.duration : null, paused: element.paused, readyState: element.readyState, error: element.error?.code })) }
     }
-    pageSnapshotsRef.current.set(view, snapshot)
+    // Retain only writes that have not reached disk. Successful snapshots remain
+    // available to diagnostics without keeping every visited page's HTML in RAM.
+    const snapshotKey = `${project?.path ?? ''}\n${view}`
+    pageSnapshotsRef.current.set(snapshotKey, snapshot)
+    void window.modmind.diagnostics.savePageSnapshot(snapshot).then(() => {
+      if (pageSnapshotsRef.current.get(snapshotKey) === snapshot) pageSnapshotsRef.current.delete(snapshotKey)
+    }).catch(error => window.modmind.diagnostics.reportError({ name: 'DiagnosticPageSaveError', message: String(error) }, 'save-page-snapshot'))
     return snapshot
   }
-
-  useEffect(() => {
-    pageSnapshotsRef.current.clear()
-  }, [project?.path])
 
   useEffect(() => {
     const timer = window.setTimeout(() => capturePageSnapshot(), 250)
@@ -2605,41 +2620,47 @@ export default function App(): React.JSX.Element {
     if (!taskProjectPath) return
     // Pausing keeps the project checkpoint and Codex session for a later
     // natural-language "继续" or explicit recovery.
-    nextAiRunToken(taskProjectPath)
-    setNotice('正在停止 Agent，等待进程完全退出…')
+    const stopToken = nextAiRunToken(taskProjectPath)
+    const isCurrentStop = (): boolean => normalizeProjectPath(projectPathRef.current) === normalizeProjectPath(taskProjectPath)
+      && isCurrentAiRunToken(taskProjectPath, stopToken)
+    const finishStopping = (): void => {
+      setPlanning(false)
+      setRunningBackend(undefined)
+      setBeginnerTaskState('idle')
+      setAiOutputStatus('idle')
+      setAiTimeline((current) => settleWorkbenchActivity(current))
+      setNotice('任务已停止')
+      void window.modmind.ai.getRecovery(taskProjectPath).then(recovery => {
+        if (recovery.lifecycle === 'paused' && recovery.pending && isCurrentStop()) setAiRecovery(recovery)
+      }).catch(() => undefined)
+    }
+    setNotice('正在停止任务…')
     const cancellation = (async (): Promise<void> => {
       try {
         const result = await window.modmind.ai.cancelCode(workspaceSessionRef.current || undefined, taskProjectPath)
-        if (normalizeProjectPath(projectPathRef.current) !== normalizeProjectPath(taskProjectPath)) return
+        if (!isCurrentStop()) return
         if (result.status === 'timed_out') {
-          const taskState = await window.modmind.ai.getProjectTaskState(taskProjectPath).catch(() => null)
-          if (normalizeProjectPath(projectPathRef.current) !== normalizeProjectPath(taskProjectPath)) return
-          const stillRunning = Boolean(taskState?.startedAt)
-          setPlanning(stillRunning)
-          setProcessingStartedAt(taskState?.startedAt)
-          setRunningBackend(taskState?.backend)
-          setAiOutputStatus(stillRunning ? 'running' : 'idle')
-          setNotice(stillRunning
-            ? `Agent 进程尚未完全退出（仍有 ${result.remaining} 个任务），未允许新任务覆盖它；可再次停止或导出诊断`
-            : 'Agent 已停止')
-          if (stillRunning) return
+          setNoticeState('停止超时，仍在尝试关闭任务')
+          const deadline = Date.now() + 20_000
+          while (isCurrentStop() && Date.now() < deadline) {
+            await new Promise(resolve => window.setTimeout(resolve, 500))
+            if (!isCurrentStop()) return
+            const state = await window.modmind.ai.getProjectTaskState(taskProjectPath).catch(() => null)
+            if (!isCurrentStop()) return
+            if (state && !state.startedAt) {
+              finishStopping()
+              return
+            }
+          }
+          if (isCurrentStop()) setNoticeState('停止超时，可以再次点击停止或导出诊断')
+          return
         }
-        setPlanning(false)
-        setProcessingStartedAt(undefined)
-        setRunningBackend(undefined)
-        setBeginnerTaskState('idle')
-        setAiOutputStatus('idle')
-        setAiTimeline((current) => settleWorkbenchActivity(current))
-        setNotice(result.status === 'idle' ? '当前没有正在运行的 Agent 任务' : 'Agent 已完全停止，恢复点已保留')
+        finishStopping()
       } catch (error) {
         const taskState = await window.modmind.ai.getProjectTaskState(taskProjectPath).catch(() => null)
-        if (normalizeProjectPath(projectPathRef.current) !== normalizeProjectPath(taskProjectPath)) return
-        const stillRunning = Boolean(taskState?.startedAt)
-        setPlanning(stillRunning)
-        setProcessingStartedAt(taskState?.startedAt)
-        setRunningBackend(taskState?.backend)
-        setAiOutputStatus(stillRunning ? 'running' : 'idle')
-        setNotice(stillRunning ? `Agent 停止失败：${errorMessage(error)}` : 'Agent 已停止')
+        if (!isCurrentStop()) return
+        if (taskState && !taskState.startedAt) finishStopping()
+        else setNoticeState(`停止失败：${errorMessage(error)}`)
       } finally {
         cancelAiPromiseRef.current = null
       }
@@ -2762,7 +2783,7 @@ export default function App(): React.JSX.Element {
   }
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || !planning) return
+      if (event.key !== 'Escape' || event.defaultPrevented || !planning || document.querySelector('[role="dialog"]')) return
       event.preventDefault()
       cancelAi()
     }
@@ -2780,10 +2801,12 @@ export default function App(): React.JSX.Element {
   const [deviceBusy, setDeviceBusy] = useState(false)
   const [remoteBusy, setRemoteBusy] = useState(false)
   const [deviceAccountOpen, setDeviceAccountOpen] = useState(false)
+  const accountProfile = useAccountProfile(deviceState, deviceAccountOpen)
   const [beginnerAiPreferences, setBeginnerAiPreferences] = useState<BeginnerAiPreferences>({ model: 'gpt-5.6-sol', reasoningLevel: 'auto', fastMode: false })
   const [workbenchAiOverride, setWorkbenchAiOverride] = useSurfaceAiSelection('workspace')
   const workbenchDefaultBackend = uiMode === 'beginner' ? 'quota' : settings.codingBackend
   const workbenchAiSelection = workbenchAiOverride?.backend === workbenchDefaultBackend ? workbenchAiOverride : defaultAiSelection(workbenchDefaultBackend, beginnerAiPreferences, settings.externalAgents)
+  useLiveAiSelection(workbenchAiSelection, project?.path, 'workspace', activeWorkbenchConversationId, message => setNotice(message))
   const workbenchAiPreferences = { ...beginnerAiPreferences, model: workbenchAiSelection.model, reasoningLevel: workbenchAiSelection.reasoningLevel,
     reasoningEffortOptions: workbenchDefaultBackend === 'quota' ? beginnerAiPreferences.reasoningEffortOptions : workbenchDefaultBackend === 'codex' ? settings.externalAgents?.codex?.reasoningEffortOptions : undefined }
   const [workbenchExternalModels, setWorkbenchExternalModels] = useState<{ backend: string; models: AiModelInfo[] }>({ backend: '', models: [] })
@@ -2802,6 +2825,10 @@ export default function App(): React.JSX.Element {
   const [diagnosticOptions, setDiagnosticOptions] = useState<DiagnosticExportOptions>({})
   const [updateInfo, setUpdateInfo] = useState<AppVersionCheckResult | null>(null)
   const [changelog, setChangelog] = useState<AppChangelogSnapshot | null>(null)
+  const [changelogTarget, setChangelogTarget] = useState<AppChangelogTarget | null>(null)
+  useEffect(() => {
+    if (changelogTarget && view !== 'settings') { setChangelogTarget(null); setChangelog(null) }
+  }, [view, changelogTarget])
   const [startupChangelogChecked, setStartupChangelogChecked] = useState(false)
   useEffect(() => {
     if (isDetachedWindow || bootstrapping) return
@@ -2843,6 +2870,23 @@ export default function App(): React.JSX.Element {
     sameApiBaseUrl(agentDraft.baseUrl, settings.externalAgents?.codex?.baseUrl) && settings.externalAgents?.codex?.hasStoredKey
     || sameApiBaseUrl(agentDraft.baseUrl, localCodexScan?.baseUrl) && localCodexScan?.hasApiKey
   )
+  const [agentDraftName, setAgentDraftName] = useState('')
+  const [draftIsNew, setDraftIsNew] = useState(false)
+  const [pendingNewProfileId, setPendingNewProfileId] = useState<string | null>(null)
+  const connectionTestGeneration = useRef(0)
+  const [testingConnection, setTestingConnection] = useState(false)
+  const [connectionTest, setConnectionTest] = useState<CodexConnectionTestResult | null>(null)
+  const [connectionTestError, setConnectionTestError] = useState('')
+  const invalidateConnectionTest = (): void => { connectionTestGeneration.current += 1; setTestingConnection(false); setConnectionTest(null); setConnectionTestError('') }
+  const initializedCodexProfileNameRef = useRef(false)
+  useEffect(() => {
+    if (initializedCodexProfileNameRef.current) return
+    const active = settings.codexProfiles?.find((p) => p.id === settings.activeCodexProfileId)
+    if (active) {
+      setAgentDraftName(active.name)
+      initializedCodexProfileNameRef.current = true
+    }
+  }, [settings.codexProfiles, settings.activeCodexProfileId])
   const [aiHistoryLoadedKey, setAiHistoryLoadedKey] = useState('')
   const [workbenchPersistenceState, setWorkbenchPersistenceState] = useState<WorkbenchPersistenceState>('loading')
   const [workbenchPersistenceMessage, setWorkbenchPersistenceMessage] = useState('正在读取对话')
@@ -3169,7 +3213,7 @@ export default function App(): React.JSX.Element {
   }, [])
   const isForegroundProject = (projectPath: string): boolean => normalizeProjectPath(projectPathRef.current) === normalizeProjectPath(projectPath)
   const handleContextPause = async (error: unknown, projectPath: string): Promise<boolean> => {
-    if (!rawErrorMessage(error).includes('连续整理上下文')) return false
+    if (!/连续整理上下文|检测到异常扣费/.test(rawErrorMessage(error))) return false
     const recovery = await window.modmind.ai.getRecovery(projectPath).catch(() => null)
     if (isForegroundProject(projectPath)) {
       setBeginnerTaskState('idle')
@@ -3492,7 +3536,8 @@ export default function App(): React.JSX.Element {
       const visible = [...settingsPendingPatchesRef.current.values()].reduce(mergeAgentSettingsPatch, value)
       settingsRef.current = visible
       setSettings(visible)
-    })
+      setChangelogSettingsReady(true)
+    }).catch(error => console.warn('设置读取失败', error))
     void window.modmind.imageStudio.getSettings().then(setImageStudioSettings).catch(() => undefined)
     void window.modmind.device.getState().then(applyDeviceState).catch(() => undefined)
     void window.modmind.remote.getState().then(setRemoteState).catch(() => undefined)
@@ -3605,6 +3650,7 @@ export default function App(): React.JSX.Element {
     const removeAiListener = window.modmind.ai.onProgress((event) => {
       const backgroundKey = backgroundProjectPath(event.projectPath)
       if (event.sessionId?.startsWith('inspiration-')) return
+      if (!backgroundKey && event.changedFiles?.some(file => /^(?:src\/main\/java\/|src\/main\/resources\/assets\/)/.test(file))) window.dispatchEvent(new Event('modmind-item-sources-changed'))
       if (backgroundKey) {
         const cachedConversation = projectWorkbenchCacheRef.current.get(backgroundKey)?.activeConversationId
         if (event.conversationId && cachedConversation && event.conversationId !== cachedConversation) return
@@ -3760,6 +3806,7 @@ export default function App(): React.JSX.Element {
   }
 
   const resumeInterruptedAi = async (): Promise<void> => {
+    const requestAiSelection = { ...workbenchAiSelection }
     const taskProjectPath = project?.path
     if (!taskProjectPath || !recoveryBelongsToConversation(aiRecovery, activeWorkbenchConversationId)) return
     const runToken = nextAiRunToken(taskProjectPath)
@@ -3775,7 +3822,7 @@ export default function App(): React.JSX.Element {
     setAiOutputStatus('running')
     setAiTimeline((current) => reduceWorkbenchProgress(current, { id: `recovery-${Date.now()}`, runId: `recovery-${taskProjectPath}`, stage: 'planning', title: '正在继续任务', detail: '从保存的检查点恢复并重新验证', status: 'running', time: new Date().toISOString() }, humanizeActivity))
     try {
-      const result = await window.modmind.ai.resumeRecovery(taskProjectPath, activeWorkbenchConversationId, uiMode === 'advanced' ? workbenchFeatures : undefined)
+      const result = await window.modmind.ai.resumeRecovery(taskProjectPath, activeWorkbenchConversationId, uiMode === 'advanced' ? workbenchFeatures : undefined, requestAiSelection.model.trim() ? requestAiSelection : undefined)
       if (!isCurrentAiRunToken(taskProjectPath, runToken)) return
       storeProjectPlan(taskProjectPath, result)
       await refreshFilesFor(taskProjectPath)
@@ -3806,7 +3853,7 @@ export default function App(): React.JSX.Element {
         if (recovery.pending && normalizeProjectPath(projectPathRef.current) === normalizeProjectPath(taskProjectPath)) setAiRecovery(recovery)
       }
     } finally {
-      if (isForegroundProject(taskProjectPath)) {
+      if (isCurrentAiRunToken(taskProjectPath, runToken) && isForegroundProject(taskProjectPath)) {
         setPlanning(false)
       }
     }
@@ -4638,8 +4685,8 @@ export default function App(): React.JSX.Element {
         if (recovery.pending && isForegroundProject(taskProjectPath)) setAiRecovery(recovery)
       }
     } finally {
-      if (isForegroundProject(taskProjectPath)) setPlanning(false)
-      else {
+      if (isCurrentAiRunToken(taskProjectPath, runToken) && isForegroundProject(taskProjectPath)) setPlanning(false)
+      else if (isCurrentAiRunToken(taskProjectPath, runToken)) {
         const key = normalizeProjectPath(taskProjectPath)
         const current = projectWorkbenchCacheRef.current.get(key) ?? emptyProjectWorkbenchState()
         projectWorkbenchCacheRef.current.set(key, {...current, planning: false})
@@ -4861,8 +4908,8 @@ export default function App(): React.JSX.Element {
         setNotice(detail)
       }
     } finally {
-      if (isForegroundProject(taskProjectPath)) setPlanning(false)
-      else {
+      if (isCurrentAiRunToken(taskProjectPath, runToken) && isForegroundProject(taskProjectPath)) setPlanning(false)
+      else if (isCurrentAiRunToken(taskProjectPath, runToken)) {
         const key = normalizeProjectPath(taskProjectPath)
         const current = projectWorkbenchCacheRef.current.get(key) ?? emptyProjectWorkbenchState()
         projectWorkbenchCacheRef.current.set(key, {...current, planning: false})
@@ -5038,40 +5085,182 @@ export default function App(): React.JSX.Element {
     void saveSettingsPatch({ javaPreferences: { ...base, [scenario]: value } })
   }
 
-  const configureExternalAgent = async (kind: ExternalAgentKind): Promise<void> => {
-    if (configuringAgents[kind]) return
-    const current = settingsRef.current.externalAgents?.codex
-    const model = current?.model?.trim() || ''
-    const configuration: ExternalAgentConfiguration = { ...current, ...agentDraft, mode: 'hosted', model }
-    if (!configuration.baseUrl?.trim()) {
-      setNotice('请填写 Base URL')
+  const codexProfiles = (settings.codexProfiles ?? []) as CodexProfileSummary[]
+  const activeCodexProfileId = settings.activeCodexProfileId ?? null
+  const confirmDiscardConnectionDraft = async (): Promise<boolean> => {
+    const active = settings.codexProfiles?.find(profile => profile.id === activeCodexProfileId)
+    const dirty = Boolean(agentDraft.apiKey?.trim()) || (agentDraft.baseUrl ?? '') !== (settings.externalAgents?.codex?.baseUrl ?? '') || agentDraftName !== (active?.name ?? '')
+    if (!dirty || draftIsNew && !agentDraft.apiKey?.trim() && !agentDraft.baseUrl?.trim() && !agentDraftName.trim()) return true
+    return requestConfirm({ title: '放弃未保存的连接修改？', message: '当前填写的连接信息尚未保存。', confirmLabel: '放弃并切换' })
+  }
+
+  const updateCodexConnection = async (mutate: () => Promise<unknown>): Promise<AgentSettings> => {
+    ++aiSettingsSelectionGeneration.current
+    ++localCodexScanGeneration.current
+    localCodexScanInFlight.current = null
+    setLocalCodexScanning(false)
+    const save = settingsSaveTailRef.current.catch(() => undefined).then(async () => {
+      await mutate()
+      const refreshed = await window.modmind.settings.getAgent()
+      settingsConfirmedRef.current = refreshed
+      const visible = [...settingsPendingPatchesRef.current.values()].reduce(mergeAgentSettingsPatch, refreshed)
+      settingsRef.current = visible
+      setSettings(visible)
+      return refreshed
+    })
+    settingsSaveTailRef.current = save.then(() => undefined, () => undefined)
+    return save
+  }
+
+  const handleSaveConnection = async (): Promise<void> => {
+    if (configuringAgents.codex) return
+    const baseUrl = agentDraft.baseUrl?.trim()
+    if (!baseUrl) { setNotice('请填写 Base URL'); return }
+    const inherited = !draftIsNew && settings.externalAgents?.codex?.model?.trim() || ''
+    const tested = connectionTest?.ok ? connectionTest.models : []
+    const model = agentDraft.model?.trim() || (tested.includes(inherited) ? inherited : tested[0] || inherited)
+    if (!model) { setNotice('请填写模型 ID，或测试连接后选择模型'); return }
+    if (draftIsNew && !agentDraft.apiKey?.trim()) { setNotice('请填写 API Key'); return }
+    const id = pendingNewProfileId ?? activeCodexProfileId ?? crypto.randomUUID()
+    setConfiguringAgents(current => ({ ...current, codex: true }))
+    try {
+      const existing = draftIsNew ? undefined : settings.codexProfiles?.find(profile => profile.id === id)
+      const refreshed = await updateCodexConnection(async () => {
+        await window.modmind.externalAgents.saveProfile({ ...existing, id, name: agentDraftName.trim() || '默认连接', mode: 'hosted', baseUrl, model, apiKey: agentDraft.apiKey })
+        await window.modmind.externalAgents.setActiveProfile(id)
+      })
+      setAgentDraft({ baseUrl: refreshed.externalAgents?.codex?.baseUrl ?? '', apiKey: '' })
+      setDraftIsNew(false)
+      setPendingNewProfileId(null)
+      setLocalCodexScan(null)
+      setNotice('连接已保存')
+      void scanLocalCodex()
+    } catch (error) { setNotice(`保存连接失败：${errorMessage(error)}`) }
+    finally { setConfiguringAgents(current => ({ ...current, codex: false })) }
+  }
+
+  const handleSelectProfile = async (id: string): Promise<void> => {
+    if (!await confirmDiscardConnectionDraft()) return
+    invalidateConnectionTest()
+    if (draftIsNew) {
+      setDraftIsNew(false)
+      setPendingNewProfileId(null)
+    }
+    if (id === activeCodexProfileId && settings.externalAgents?.codex?.mode === 'hosted') {
+      setAgentDraft({ baseUrl: settings.externalAgents?.codex?.baseUrl ?? '', apiKey: '' })
+      const profile = codexProfiles.find((p) => p.id === id)
+      if (profile) setAgentDraftName(profile.name)
       return
     }
-    setConfiguringAgents((current) => ({ ...current, [kind]: true }))
+    setConfiguringAgents((current) => ({ ...current, codex: true }))
     try {
-      // Retire old scans without waiting for their provider; only local writes serialize.
-      ++aiSettingsSelectionGeneration.current
-      ++localCodexScanGeneration.current
+      const refreshed = await updateCodexConnection(() => window.modmind.externalAgents.setActiveProfile(id))
+      setAgentDraft({ baseUrl: refreshed.externalAgents?.codex?.baseUrl ?? '', apiKey: '' })
+      const profile = refreshed.codexProfiles?.find((p) => p.id === id)
+      if (profile) setAgentDraftName(profile.name)
+      setNotice(`已切换到连接：${profile?.name ?? ''}`)
+      localCodexScanGeneration.current += 1
       localCodexScanInFlight.current = null
-      setLocalCodexScanning(false)
-      const save = settingsSaveTailRef.current.catch(() => undefined).then(async () => {
-        const result = await window.modmind.externalAgents.configure(kind, configuration)
-        const refreshedSettings = result.settings ?? await window.modmind.settings.getAgent()
-        settingsConfirmedRef.current = refreshedSettings
-        const visible = [...settingsPendingPatchesRef.current.values()].reduce(mergeAgentSettingsPatch, refreshedSettings)
-        settingsRef.current = visible
-        setSettings(visible)
-        setAgentDraft({ baseUrl: refreshedSettings.externalAgents?.codex?.baseUrl ?? '', apiKey: '' })
-      })
-      settingsSaveTailRef.current = save.catch(() => undefined)
-      await save
-      setNotice('连接已保存到本地设置')
       setLocalCodexScan(null)
       void scanLocalCodex()
     } catch (error) {
-      setNotice(`连接保存失败：${errorMessage(error)}`)
+      setNotice(`切换连接失败：${errorMessage(error)}`)
     } finally {
-      setConfiguringAgents((current) => ({ ...current, [kind]: false }))
+      setConfiguringAgents((current) => ({ ...current, codex: false }))
+    }
+  }
+
+  const handleDeleteProfile = async (id: string): Promise<void> => {
+    const target = codexProfiles.find((p) => p.id === id)
+    const confirmed = await requestConfirm({
+      title: '删除自定义 API 连接',
+      message: `确定删除“${target?.name || target?.baseUrl || '该连接'}”吗？`,
+      detail: '保存的 API Key 会同时从本机加密存储中移除，此操作无法撤销。',
+      confirmLabel: '删除',
+      tone: 'danger',
+      actionIcon: 'delete'
+    })
+    if (!confirmed) return
+    try {
+      const refreshed = await updateCodexConnection(() => window.modmind.externalAgents.deleteProfile(id))
+      if (id === activeCodexProfileId) {
+        setDraftIsNew(false)
+        setPendingNewProfileId(null)
+        setAgentDraft({ baseUrl: refreshed.externalAgents?.codex?.baseUrl ?? '', apiKey: '' })
+        const profile = refreshed.codexProfiles?.find((p) => p.id === refreshed.activeCodexProfileId)
+        if (profile) setAgentDraftName(profile.name)
+      }
+      setNotice('已删除自定义 API 连接')
+    } catch (error) {
+      setNotice(`删除连接失败：${errorMessage(error)}`)
+    }
+  }
+
+  const handleAddProfile = async (): Promise<void> => {
+    if (draftIsNew) return
+    if (!await confirmDiscardConnectionDraft()) return
+    setDraftIsNew(true)
+    setPendingNewProfileId(`p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`)
+    setAgentDraft({ baseUrl: '', apiKey: '' })
+    setAgentDraftName('')
+    invalidateConnectionTest()
+  }
+
+  const handleCancelNewProfile = (): void => {
+    setDraftIsNew(false)
+    setPendingNewProfileId(null)
+    setAgentDraft({ baseUrl: settings.externalAgents?.codex?.baseUrl ?? '', apiKey: '' })
+    const profile = codexProfiles.find((p) => p.id === activeCodexProfileId)
+    if (profile) setAgentDraftName(profile.name)
+    invalidateConnectionTest()
+  }
+
+  // The IPC layer rewrites `error` into a generic sentence, so build the diagnostic
+  // line from the structured fields instead — that is the whole point of the button.
+  const describeConnectionTest = (result: CodexConnectionTestResult): string => {
+    const status = result.httpStatus
+    if (result.failureKind === 'credential-required') return '地址已改变，请为新地址填写 API Key 后再测试'
+    if (result.failureKind === 'invalid-payload') return '返回的不是有效模型目录，请确认接口地址'
+    if (status === 401) return 'HTTP 401 · API Key 无效，或该密钥已被吊销'
+    if (status === 403) return 'HTTP 403 · 密钥没有访问权限，或该地区被限制'
+    if (status === 404) return 'HTTP 404 · 这个地址没有 /models 接口，请确认 Base URL（多数服务以 /v1 结尾）'
+    if (status === 429) return 'HTTP 429 · 请求过于频繁或额度不足，稍后再试'
+    if (typeof status === 'number' && status >= 500) return `HTTP ${status} · 服务端出错，不是本地配置问题`
+    if (typeof status === 'number') return `HTTP ${status} · 接口拒绝了请求`
+    const code = result.failureCode ?? ''
+    if (result.failureKind === 'timeout') return '连接超时 · 20 秒内没有响应，地址可能不通，或被网络/代理拦截'
+    if (code === 'ECONNREFUSED') return '连接被拒绝 · 该端口没有服务在监听，请检查地址和端口'
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') return '域名解析失败 · 请检查地址拼写、DNS 或代理设置'
+    if (/CERT|TLS|SSL/.test(code)) return '证书校验失败 · 可能是自签证书或代理拦截了连接'
+    if (result.failureKind === 'network') return '无法连接 · 网络不通或请求被拦截，请检查 Base URL 与代理'
+    return result.error || '未知错误'
+  }
+
+  const handleTestConnection = async (): Promise<void> => {
+    const baseUrl = agentDraft.baseUrl?.trim() || settings.externalAgents?.codex?.baseUrl || ''
+    if (!baseUrl) {
+      setNotice('请先填写 Base URL 再测试连接')
+      return
+    }
+    invalidateConnectionTest()
+    const generation = connectionTestGeneration.current
+    setTestingConnection(true)
+    try {
+      const result = await window.modmind.externalAgents.testConnection({
+        baseUrl,
+        apiKey: agentDraft.apiKey?.trim() || undefined,
+        id: draftIsNew ? undefined : activeCodexProfileId ?? undefined
+      })
+      if (generation !== connectionTestGeneration.current) return
+      setConnectionTest(result)
+      if (!result.ok) setConnectionTestError(describeConnectionTest(result))
+    } catch (error) {
+      const message = errorMessage(error)
+      if (generation !== connectionTestGeneration.current) return
+      setConnectionTestError(message)
+      setConnectionTest({ ok: false, baseUrl, models: [], latencyMs: 0, error: message })
+    } finally {
+      if (generation === connectionTestGeneration.current) setTestingConnection(false)
     }
   }
 
@@ -5084,7 +5273,11 @@ export default function App(): React.JSX.Element {
         let timer: ReturnType<typeof setTimeout> | undefined
         current.state.imageWorkflows = await Promise.race([imageWorkflowDiagnosticState().catch(error => ({ error: String(error) })), new Promise(resolve => { timer = setTimeout(() => resolve({ status: 'timeout' }), 3000) })]).finally(() => clearTimeout(timer))
       }
-      const target = await window.modmind.diagnostics.exportLogs([...pageSnapshotsRef.current.values()], diagnosticOptions)
+      // Include the current enriched capture and any failed writes directly;
+      // the main process reads the other visited pages from disk, one at a time.
+      const pages = [...pageSnapshotsRef.current.values()].filter(page => page.state?.projectPath === project?.path && page !== current)
+      if (current) pages.push(current)
+      const target = await window.modmind.diagnostics.exportLogs(pages, diagnosticOptions)
       if (target) setNotice(`诊断日志已导出：${target}`)
     } catch (error) {
       setNotice(`诊断日志导出失败：${errorMessage(error)}`)
@@ -5154,6 +5347,7 @@ export default function App(): React.JSX.Element {
     setSettingsFeedback('正在保存 AI 偏好…')
     try {
       setBeginnerAiPreferences(await window.modmind.device.saveAiPreferences(next))
+      if (patch.model !== undefined) resetSurfaceAiSelections()
       setSettingsFeedback('AI 偏好已保存')
     } catch (error) {
       setBeginnerAiPreferences(previous)
@@ -5182,9 +5376,8 @@ export default function App(): React.JSX.Element {
       setExternalAgentsReady(true)
       const current = settingsRef.current.externalAgents?.codex
       if (scannedConnection?.mode === 'hosted' && current?.mode === 'hosted' && current.baseUrl === scannedConnection.baseUrl && result.models.length) {
-        if (!current.model?.trim() || result.baseUrl !== current.baseUrl) {
-          await saveLocalCodexPreference({ baseUrl: result.baseUrl,
-            ...(!current.model?.trim() ? { model: result.models[0], reasoningEffort: undefined } : {}) })
+        if (!current.model?.trim() && result.defaultModel) {
+          await saveLocalCodexPreference({ model: result.defaultModel, reasoningEffort: undefined })
         }
       }
       return result
@@ -5207,16 +5400,17 @@ export default function App(): React.JSX.Element {
   const saveLocalCodexPreference = async (patch: Partial<ExternalAgentConfiguration>): Promise<void> => {
     const current = settingsRef.current
     await saveSettingsPatch({ externalAgents: { ...current.externalAgents, codex: { ...current.externalAgents?.codex, mode: current.externalAgents?.codex?.mode ?? 'local', ...patch } } })
+    if (patch.model !== undefined) resetSurfaceAiSelections()
   }
 
   useEffect(() => {
-    if (visibleAiSettingsBackend !== 'codex' || view !== 'settings') return
+    if (visibleAiSettingsBackend !== 'codex' || view !== 'settings' || draftIsNew) return
     const storedUrl = settings.externalAgents?.codex?.baseUrl ?? ''
     const preferredUrl = settings.externalAgents?.codex?.mode === 'hosted' ? storedUrl || localCodexScan?.baseUrl || '' : localCodexScan?.baseUrl || storedUrl
     setAgentDraft(current => current.baseUrl?.trim() && current.baseUrl !== storedUrl ? current : {
       ...current, baseUrl: preferredUrl
     })
-  }, [visibleAiSettingsBackend, view, localCodexScan?.baseUrl, settings.externalAgents?.codex?.baseUrl, settings.externalAgents?.codex?.mode])
+  }, [visibleAiSettingsBackend, view, localCodexScan?.baseUrl, settings.externalAgents?.codex?.baseUrl, settings.externalAgents?.codex?.mode, draftIsNew])
 
   useEffect(() => {
     if (visibleAiSettingsBackend === 'codex') void scanLocalCodex()
@@ -5261,7 +5455,8 @@ export default function App(): React.JSX.Element {
     setPlanning(true)
     setAiOutputStatus('running')
     nextAiRunToken(taskProjectPath)
-    void window.modmind.ai.switchBackend(backend, taskProjectPath, activeConversation?.sessionScope, generation)
+    const targetSelection = workbenchAiOverride?.backend === backend ? workbenchAiOverride : defaultAiSelection(backend, beginnerAiPreferences, settings.externalAgents)
+    void window.modmind.ai.switchBackend(backend, taskProjectPath, activeConversation?.sessionScope, generation, targetSelection.model.trim() ? targetSelection : undefined)
       .then(async (result) => {
         if (backendSwitchGenerationRef.current !== generation) return
         if (result.status === 'superseded') return
@@ -5708,7 +5903,7 @@ export default function App(): React.JSX.Element {
         <div className="titlebar-name"><img src={settings.darkMode ? appLogoDark : appLogo} alt="ModMind" draggable={false} />{uiMode === 'beginner' ? <div className="minimal-project-menu" ref={minimalProjectMenuRef}><button type="button" className="minimal-project-trigger" aria-expanded={minimalProjectMenuOpen} onClick={() => { setMinimalProjectMenuOpen(value => !value); void refreshRecentProjects() }}><span>{projectLauncherOpen ? '我的作品' : project?.name ?? '选择项目'}</span><ChevronDown size={13} /></button>{minimalProjectMenuOpen ? <div className="minimal-project-dropdown"><button type="button" onClick={() => { setMinimalProjectMenuOpen(false); setProjectLauncherOpen(true); setView('workspace') }}><Plus size={15} />新建作品</button><button type="button" onClick={() => { setMinimalProjectMenuOpen(false); void openProject() }}><FolderOpen size={15} />打开项目</button>{recentProjects.map(recent => <button type="button" key={recent.path} onClick={() => { setMinimalProjectMenuOpen(false); void openRecentProject(recent) }}><FolderOpen size={14} /><span>{recent.name}</span></button>)}</div> : null}</div> : null}</div>
         <div className="titlebar-actions">
           {uiMode === 'beginner' && project && !project.draft && !projectLauncherOpen ? <button className="hosted-titlebar-button" type="button" aria-label="测试" disabled={planning || building} onClick={() => setQuickTestProject(project)}><Gamepad2 size={14} /><span>测试</span></button> : null}
-          <button className="hosted-titlebar-button" type="button" title={deviceState.provider === 'custom' ? '自定义 API' : 'ModMind 账号与额度'} onClick={() => setDeviceAccountOpen(true)}><UserRound size={14} /><span>{deviceState.status === 'connected' ? deviceState.provider === 'custom' ? '自定义 API' : formatBalanceCents(deviceState.balanceCents) : '连接账号'}</span></button>
+          <button className="hosted-titlebar-button" type="button" title={deviceState.provider === 'custom' ? '自定义 API' : 'ModMind 账号与额度'} onClick={() => setDeviceAccountOpen(true)}><AccountAvatar profile={accountProfile ?? deviceState} name={accountProfile?.username ?? deviceState.username} size={18} /><span>{deviceState.status === 'connected' ? deviceState.provider === 'custom' ? '自定义 API' : formatBalanceCents(deviceState.balanceCents) : '连接账号'}</span></button>
           <label className="expert-mode-toggle" title="开启后显示完整开发工具与设置"><span>专业模式</span><input type="checkbox" checked={uiMode === 'advanced'} onChange={(event) => selectUiMode(event.target.checked ? 'advanced' : 'beginner')} /><span className="expert-mode-track" aria-hidden="true" /></label>
           <button className="titlebar-icon titlebar-sidebar-toggle" title={sidebarCollapsed ? '展开侧栏' : '收起侧栏'} aria-label={sidebarCollapsed ? '展开侧栏' : '收起侧栏'} aria-expanded={!sidebarCollapsed} aria-controls="main-sidebar" onClick={() => setSidebarCollapsed((current) => !current)}><PanelLeft size={15} /></button>
           <div className="titlebar-menu-wrap" ref={titlebarMenuRef}>
@@ -5854,7 +6049,7 @@ export default function App(): React.JSX.Element {
           />
         ) : (
           <main ref={mainContentRef} className="main-content" data-view={view}>
-            {view === 'item-editor' && project && project.kind !== 'modpack' && project.kind !== 'server-plugin' && isJavaLoader(project.loader) ? <ItemEditorWorkspace project={project} onOpenImages={() => setView('image-studio')} onBuild={() => setView('build')} onTest={() => setView('minecraft')} onFilesChanged={() => { void refreshFiles(); void refreshSnapshots() }} /> : null}
+            {view === 'item-editor' && project && project.kind !== 'modpack' && project.kind !== 'server-plugin' && isJavaLoader(project.loader) ? <ItemEditorWorkspace key={project.path} project={project} initialId={itemSelection?.path === project.path ? itemSelection.id : undefined} onOpenSource={path => void openEditorFile(path)} onOpenImages={() => setView('image-studio')} onBuild={() => setView('build')} onTest={() => setView('minecraft')} onFilesChanged={() => { void refreshFiles(); void refreshSnapshots() }} /> : null}
             {project && project.kind !== 'modpack' && project.kind !== 'server-plugin' && isJavaLoader(project.loader) ? <KeepAliveRoute key={`sounds:${project.path}`} active={view === 'sounds'}><div className="production-page"><SoundWorkspace projectPath={project.path} projectNamespace={project.namespace} onFilesChanged={() => { void refreshFiles(); void refreshSnapshots() }} /></div></KeepAliveRoute> : null}
             {project?.kind === 'modpack' ? <KeepAliveRoute key={`modpack-content:${project.path}`} active={view === 'modpack-content'}><ModpackToolsWorkspace project={project} section="content" /></KeepAliveRoute> : null}
             {view === 'relationships' && project && project.kind !== 'modpack' && isJavaLoader(project.loader) ? <AddonRelationshipsWorkspace project={project} beginner={uiMode === 'beginner'} onFilesChanged={() => { void refreshFiles(); void refreshSnapshots() }} onDecompile={(jarPath) => { setDecompileJarHandoff(jarPath); setView('decompile') }} /> : null}
@@ -5976,6 +6171,7 @@ export default function App(): React.JSX.Element {
               onEditTimelineItem={handleEditTimelineItem}
               onDeleteTimelineItem={handleDeleteTimelineItem}
               onRewindTimelineTo={handleRewindTimelineTo}
+              onOpenItems={id => { setItemSelection({ path: project.path, id }); setView('item-editor') }}
               onOpenChangedFile={(path) => { void openEditorFile(path) }}
             /> : null}
 
@@ -6246,7 +6442,8 @@ export default function App(): React.JSX.Element {
             {view === 'settings' ? (
               <div className="settings-page">
                 <h1 className="visually-hidden">设置</h1>
-                <SettingsSections feedback={settingsFeedback} initialSection={settingsInitialSection}>
+                {changelogTarget && <div className="app-changelog-return"><button className="secondary-button compact" type="button" onClick={() => setChangelogTarget(null)}>返回更新日志</button></div>}
+                <SettingsSections feedback={settingsFeedback} initialSection={settingsInitialSection} initialTarget={changelogTarget ? settingsInitialTarget : ''} navigationKey={settingsNavigationKey}>
                 {project && javaProject && !modpackProject && !pluginProject ? <section id="settings-release" className="settings-section"><div className="settings-heading"><h2>发布平台</h2></div><ReleasePlatformSettings key={project.path} project={project} /></section> : null}
                 <section id="settings-approval" className="settings-section">
                   <div className="settings-heading"><h2>执行审批</h2></div>
@@ -6262,7 +6459,7 @@ export default function App(): React.JSX.Element {
                   <div className="settings-heading"><h2>AI 模型</h2></div>
                   <div className="segmented-control" role="group" aria-label="模型来源">
                     <button type="button" className={visibleAiSettingsBackend === 'quota' ? 'active' : ''} aria-pressed={visibleAiSettingsBackend === 'quota'} onClick={() => void selectAiSettingsBackend('quota')}>ModMind</button>
-                    <button type="button" className={visibleAiSettingsBackend === 'codex' ? 'active' : ''} aria-pressed={visibleAiSettingsBackend === 'codex'} onClick={() => void selectAiSettingsBackend('codex')}>本机 Codex</button>
+                    <button type="button" className={visibleAiSettingsBackend === 'codex' ? 'active' : ''} aria-pressed={visibleAiSettingsBackend === 'codex'} onClick={() => void selectAiSettingsBackend('codex')}>自定义 API</button>
                   </div>
                   {visibleAiSettingsBackend === 'quota' ? <>
                   <ProductionSettingsPanel
@@ -6284,7 +6481,7 @@ export default function App(): React.JSX.Element {
                       else reasoningEffortOptions[beginnerAiPreferences.model] = efforts
                       void saveBeginnerAiPreference({ reasoningEffortOptions })
                     }} />
-                  <ModelContextSetting
+                  <ModelContextSetting longerContextId="allow-longer-context"
                     key={`${beginnerAiPreferences.model}:${beginnerAiPreferences.modelContextWindows?.[beginnerAiPreferences.model] ?? 'auto'}:${beginnerAiPreferences.modelAutoCompactTokenLimits?.[beginnerAiPreferences.model] ?? 'auto'}`}
                     model={beginnerAiPreferences.model}
                     value={beginnerAiPreferences.modelContextWindows?.[beginnerAiPreferences.model]}
@@ -6303,23 +6500,23 @@ export default function App(): React.JSX.Element {
                     }}
                   />
                   </> : <div className="codex-settings-gate">
-                  <fieldset className="codex-ai-settings" aria-label="本机 Codex 设置" disabled={codexSettingsBlocked} aria-hidden={codexSettingsBlocked || undefined}><div className="local-codex-settings">
+                  <fieldset className="codex-ai-settings" aria-label="自定义 API 设置" disabled={codexSettingsBlocked} aria-hidden={codexSettingsBlocked || undefined}><div className="local-codex-settings">
                     <div className="beginner-ai-preferences">
-                      <label className="beginner-model-control"><span>模型</span><div>{localCodexScan?.models.length ? <select value={settings.externalAgents?.codex?.model ?? localCodexScan.model ?? ''} disabled={configuringAgents.codex} onChange={(event) => void saveLocalCodexPreference({ model: event.target.value, reasoningEffort: undefined })}>
+                      <label className="beginner-model-control"><span>模型</span><div>{!draftIsNew && localCodexScan?.models.length ? <select value={settings.externalAgents?.codex?.model ?? localCodexScan.model ?? ''} disabled={configuringAgents.codex || draftIsNew} onChange={(event) => void saveLocalCodexPreference({ model: event.target.value, reasoningEffort: undefined })}>
                         <option value="" disabled>请选择当前服务的模型</option>
                         {settings.externalAgents?.codex?.model && !localCodexScan.models.includes(settings.externalAgents.codex.model) ? <option value={settings.externalAgents.codex.model}>{settings.externalAgents.codex.model}</option> : null}
                         {localCodexScan.models.map(model => <option key={model} value={model}>{model}</option>)}
-                      </select> : <input key={settings.externalAgents?.codex?.model ?? localCodexScan?.model ?? ''} defaultValue={settings.externalAgents?.codex?.model ?? localCodexScan?.model ?? ''} placeholder="输入模型 ID" disabled={configuringAgents.codex} onBlur={event => { const model = event.target.value.trim(); if (model && model !== settings.externalAgents?.codex?.model) void saveLocalCodexPreference({ model, reasoningEffort: undefined }) }} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} />}<button type="button" className="icon-button" title="刷新当前服务的模型" disabled={localCodexScanning || configuringAgents.codex} onClick={() => void scanLocalCodex()}>{localCodexScanning ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}</button></div></label>
-                      <div className="beginner-reasoning-control"><span>思考强度</span><ReasoningControl value={settings.externalAgents?.codex?.reasoningEffort ?? 'auto'} allowedEfforts={selectedReasoningEfforts(settings.externalAgents?.codex?.model ?? '', settings.externalAgents?.codex?.reasoningEffortOptions)} disabled={configuringAgents.codex} onChange={value => void saveLocalCodexPreference({ reasoningEffort: value === 'auto' ? undefined : value })} /></div>
+                      </select> : <input key={draftIsNew ? pendingNewProfileId : settings.externalAgents?.codex?.model ?? localCodexScan?.model ?? ''} defaultValue={draftIsNew ? agentDraft.model ?? '' : settings.externalAgents?.codex?.model ?? localCodexScan?.model ?? ''} placeholder="输入模型 ID" disabled={configuringAgents.codex} onBlur={event => { const model = event.target.value.trim(); if (draftIsNew) setAgentDraft(current => ({ ...current, model })); else if (model && model !== settings.externalAgents?.codex?.model) void saveLocalCodexPreference({ model, reasoningEffort: undefined }) }} onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }} />}<button type="button" className="icon-button" title="刷新当前服务的模型" disabled={localCodexScanning || configuringAgents.codex || draftIsNew} onClick={() => void scanLocalCodex()}>{localCodexScanning ? <LoaderCircle className="spin" size={14} /> : <RotateCcw size={14} />}</button></div></label>
+                      <div className="beginner-reasoning-control"><span>思考强度</span><ReasoningControl value={settings.externalAgents?.codex?.reasoningEffort ?? 'auto'} allowedEfforts={selectedReasoningEfforts(settings.externalAgents?.codex?.model ?? '', settings.externalAgents?.codex?.reasoningEffortOptions)} disabled={configuringAgents.codex || draftIsNew} onChange={value => void saveLocalCodexPreference({ reasoningEffort: value === 'auto' ? undefined : value })} /></div>
                     </div>
                     {localCodexScanError && !codexSettingsBlocked ? <p role="alert">{localCodexScanError} <button className="secondary-button compact" type="button" onClick={() => void scanLocalCodex()}>重试</button></p> : null}
-                    <ModelContextSetting
-                      key={`codex:${settings.externalAgents?.codex?.mode}:${settings.externalAgents?.codex?.model}:${settings.externalAgents?.codex?.modelContextWindows?.[settings.externalAgents?.codex?.model ?? ''] ?? (settings.externalAgents?.codex?.mode !== 'hosted' ? localCodexScan?.contextWindow : undefined) ?? 'auto'}:${settings.externalAgents?.codex?.modelAutoCompactTokenLimits?.[settings.externalAgents?.codex?.model ?? ''] ?? (settings.externalAgents?.codex?.mode !== 'hosted' ? localCodexScan?.autoCompactTokenLimit : undefined) ?? 'auto'}`}
+                    <ModelContextSetting longerContextId="allow-longer-context"
+                      key={`codex:${settings.externalAgents?.codex?.mode}:${settings.externalAgents?.codex?.model}:${settings.externalAgents?.codex?.modelContextWindows?.[settings.externalAgents?.codex?.model ?? ''] ?? settings.externalAgents?.codex?.declaredModelContextWindows?.[settings.externalAgents?.codex?.model ?? ''] ?? (settings.externalAgents?.codex?.mode !== 'hosted' ? localCodexScan?.contextWindow : undefined) ?? 'auto'}:${settings.externalAgents?.codex?.modelAutoCompactTokenLimits?.[settings.externalAgents?.codex?.model ?? ''] ?? (settings.externalAgents?.codex?.mode !== 'hosted' ? localCodexScan?.autoCompactTokenLimit : undefined) ?? 'auto'}`}
                       model={settings.externalAgents?.codex?.model ?? localCodexScan?.model ?? ''}
-                      value={settings.externalAgents?.codex?.modelContextWindows?.[settings.externalAgents?.codex?.model ?? ''] ?? (settings.externalAgents?.codex?.mode !== 'hosted' ? localCodexScan?.contextWindow : undefined)}
+                      value={settings.externalAgents?.codex?.modelContextWindows?.[settings.externalAgents?.codex?.model ?? ''] ?? settings.externalAgents?.codex?.declaredModelContextWindows?.[settings.externalAgents?.codex?.model ?? ''] ?? (settings.externalAgents?.codex?.mode !== 'hosted' ? localCodexScan?.contextWindow : undefined)}
                       compactValue={settings.externalAgents?.codex?.modelAutoCompactTokenLimits?.[settings.externalAgents?.codex?.model ?? ''] ?? (settings.externalAgents?.codex?.mode !== 'hosted' ? localCodexScan?.autoCompactTokenLimit : undefined)}
                       allowLongerContext={Boolean(settings.allowLongerContext)}
-                      saving={Boolean(configuringAgents.codex)}
+                      saving={Boolean(configuringAgents.codex) || draftIsNew}
                       onAllowLongerContextChange={allowLongerContext => void saveSettingsPatch({ allowLongerContext })}
                       onSave={(value, compactValue) => {
                         const model = settings.externalAgents?.codex?.model ?? localCodexScan?.model ?? ''
@@ -6332,12 +6529,38 @@ export default function App(): React.JSX.Element {
                     />
                   </div>
                   <div className="external-agent-settings">
+                    <div className="codex-profile-manager" id="custom-api-connections">
+                      <div className="codex-profile-manager-head">
+                        <h3>自定义 API 连接</h3>
+                        <button className="secondary-button compact" type="button" onClick={handleAddProfile} disabled={draftIsNew || codexSettingsBlocked}><Plus size={14} />新增连接</button>
+                      </div>
+                      <div className="codex-profile-list">
+                        {codexProfiles.length === 0 ? <p className="codex-profile-empty">还没有保存的自定义连接。点击“新增连接”创建一个，或直接在下方填写后保存。</p> : codexProfiles.map((profile) => (
+                          <div className={`codex-profile-row${profile.id === activeCodexProfileId ? ' active' : ''}`} key={profile.id}>
+                            <button className="codex-profile-main" type="button" disabled={configuringAgents.codex} onClick={() => void handleSelectProfile(profile.id)}>
+                              <span className="codex-profile-name">{profile.name}{profile.id === activeCodexProfileId && <span className="codex-profile-badge"><Plug size={12} />当前</span>}</span>
+                              <span className="codex-profile-url">{profile.baseUrl || '（未填写地址）'}{profile.hasStoredKey ? ' · 已保存密钥' : ''}</span>
+                            </button>
+                            <div className="codex-profile-actions">
+                              <button className="icon-button" type="button" title="删除该连接" disabled={configuringAgents.codex} onClick={() => void handleDeleteProfile(profile.id)}><Trash2 size={15} /></button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
                     <div className="codex-connection-settings">
                         <div className="external-agent-editor-form">
-                          <label className="field-label">Base URL<input value={agentDraft.baseUrl ?? ''} onChange={event => setAgentDraft(current => ({ ...current, baseUrl: event.target.value }))} placeholder="https://api.example.com/v1" /></label>
-                          <label className="field-label">API Key<SecretInput secretKey="codex" stored={localCodexHasStoredKey} value={agentDraft.apiKey ?? ''} onChange={event => setAgentDraft(current => ({ ...current, apiKey: event.target.value }))} placeholder={localCodexHasStoredKey ? '已发现凭证，留空保持不变' : '输入 API Key'} /></label>
+                          <label className="field-label">连接名称<input value={agentDraftName} onChange={event => setAgentDraftName(event.target.value)} placeholder="例如：公司网关 / OpenRouter" /></label>
+                          <label className="field-label">Base URL<input value={agentDraft.baseUrl ?? ''} onChange={event => { setAgentDraft(current => ({ ...current, baseUrl: event.target.value })); invalidateConnectionTest() }} placeholder="https://api.example.com/v1" /></label>
+                          <label className="field-label">API Key<SecretInput secretKey="codex" stored={!draftIsNew && localCodexHasStoredKey} value={agentDraft.apiKey ?? ''} onChange={event => { setAgentDraft(current => ({ ...current, apiKey: event.target.value })); invalidateConnectionTest() }} placeholder={!draftIsNew && localCodexHasStoredKey ? '已发现凭证，留空保持不变' : '输入 API Key'} /></label>
                         </div>
-                        <div className="settings-actions editor-actions"><span role="status">{localCodexHasStoredKey ? '凭证已保存' : ''}</span><div className="settings-button-group"><button className="primary-button compact" type="button" disabled={configuringAgents.codex} onClick={() => void configureExternalAgent('codex')}>{configuringAgents.codex ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />}保存连接</button></div></div>
+                        <div className="settings-actions editor-actions"><span role="status">{draftIsNew ? '正在新建连接' : localCodexHasStoredKey ? '凭证已保存' : ''}</span><div className="settings-button-group">{draftIsNew && <button className="secondary-button compact" type="button" onClick={handleCancelNewProfile}>取消</button>}<button className="secondary-button compact" type="button" disabled={testingConnection} onClick={() => void handleTestConnection()}>{testingConnection ? <LoaderCircle className="spin" size={14} /> : <Plug size={14} />}测试连接</button><button className="primary-button compact" type="button" disabled={configuringAgents.codex} onClick={() => void handleSaveConnection()}>{configuringAgents.codex ? <LoaderCircle className="spin" size={14} /> : <Save size={14} />}{draftIsNew ? '新增连接' : '保存连接'}</button></div></div>
+                        <div className="codex-test-slot">{connectionTest && (
+                          <div className={`codex-test-result ${connectionTest.ok ? 'ok' : 'fail'}`} role={connectionTest.ok ? 'status' : 'alert'}>
+                            {connectionTest.ok ? <CheckCircle2 size={15} /> : <XCircle size={15} />}
+                            <span>{connectionTest.ok ? (connectionTest.models.length ? `目录可访问 · 耗时 ${connectionTest.latencyMs} ms · 候选模型 ${connectionTest.models.length} 个` : `接口可达 · 耗时 ${connectionTest.latencyMs} ms，但没有返回模型列表`) : `连接失败：${connectionTestError || connectionTest.error || '未知错误'}`}</span>
+                          </div>
+                        )}</div>
                     </div>
                   </div></fieldset>
                   {codexSettingsBlocked ? <div className="codex-install-overlay">
@@ -6527,7 +6750,7 @@ export default function App(): React.JSX.Element {
                   </div>
                 </section>
                 <section id="settings-contributions" className="settings-section"><ContributionSettings /></section>
-                <section id="settings-updates" className="settings-section"><AppMaintenanceSettings /></section>
+                <section id="settings-updates" className="settings-section"><AppMaintenanceSettings onOpenChangelog={snapshot => { setChangelogTarget(null); setChangelog(snapshot) }} /></section>
                 <section id="settings-legal" className="settings-section">
                   <div className="settings-heading"><h2>许可证与版权</h2></div>
                   <div className="settings-actions"><span><Info size={15} />当前版本原创源码按 AGPL-3.0-only 授权。软件按“现状”提供，不提供任何明示或默示保证。</span><div className="settings-button-group"><button className="secondary-button compact" type="button" onClick={() => window.open('https://github.com/waterpail114514/modmind/blob/main/LICENSE', '_blank')}><ExternalLink size={14} />查看许可证</button><button className="secondary-button compact" type="button" onClick={() => window.open('https://github.com/waterpail114514/modmind', '_blank')}><ExternalLink size={14} />获取对应源码</button></div></div>
@@ -6545,7 +6768,17 @@ export default function App(): React.JSX.Element {
       </div>
 
       <GlobalDownloadIndicator />
-      {changelog && <AppChangelogDialog snapshot={changelog} onClose={() => setChangelog(null)} onPresented={() => { void window.modmind.app.markChangelogPresented().catch(() => undefined) }} />}
+      {changelog && <AppChangelogDialog snapshot={changelog} settings={changelogSettingsReady ? settings : null} open={!changelogTarget} onNavigate={target => {
+        const destination = appChangelogSettingsTargets[target]
+        setChangelogTarget(target)
+        setSettingsInitialSection(destination.section)
+        setSettingsInitialTarget(destination.target)
+        setSettingsNavigationKey(value => value + 1)
+        if (target === 'custom-api') setAiSettingsBackend('codex')
+        if (target === 'longer-context') setAiSettingsBackend('quota')
+        setProjectLauncherOpen(false)
+        navigateToView('settings')
+      }} onClose={() => { setChangelog(null); setChangelogTarget(null) }} onPresented={() => { void window.modmind.app.markChangelogPresented().catch(() => undefined) }} />}
       {quickTestProject && project?.path === quickTestProject.path ? <QuickGameTestDialog key={quickTestProject.path} project={quickTestProject} onClose={() => setQuickTestProject(null)} onExport={() => void exportArtifact()} /> : null}
       {showCreate ? <CreateProjectDialog onClose={() => setShowCreate(false)} onCreated={(created) => { if (uiMode === 'beginner' && beginnerStartupDraft.trim()) pendingBeginnerStartRef.current = { projectPath: created.path, prompt: beginnerStartupDraft }; setProject(created); setShowCreate(false); setProjectLauncherOpen(false); setView('workspace'); void refreshRecentProjects() }} /> : null}
       {renamingProject ? <RenameProjectDialog project={renamingProject} onClose={() => setRenamingProject(null)} onRenamed={projectRenamed} /> : null}
@@ -6554,9 +6787,9 @@ export default function App(): React.JSX.Element {
       {modJarInspecting ? <ProjectInspectionDialog kind="mod" /> : null}
       {existingAnalysis ? <AdoptProjectDialog analysis={existingAnalysis} onClose={() => setExistingAnalysis(null)} onAdopted={(adopted) => { setExistingAnalysis(null); setProject(adopted); setProjectLauncherOpen(false); setView('workspace'); void refreshRecentProjects() }} /> : null}
       {modJarInspection ? <AdoptModJarDialog inspection={modJarInspection} onClose={() => setModJarInspection(null)} onAdopted={(adopted) => { setModJarInspection(null); setProject(adopted); setProjectLauncherOpen(false); setView('workspace'); void refreshRecentProjects() }} /> : null}
-      {startupChangelogChecked && !changelog && updateInfo ? <div className="modal-backdrop"><div className="dialog update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-dialog-title"><div className="dialog-header"><div><h2 id="update-dialog-title">发现新版本</h2><p>ModMind {updateInfo.latestVersion} 已发布</p></div><CloudDownload size={21} /></div><p className="recovery-copy">当前版本为 {updateInfo.currentVersion}。安装包将在后台下载，期间可以收起下载悬浮窗继续工作。</p><div className="dialog-footer"><button className="secondary-button" disabled={updateActionBusy} onClick={() => setUpdateInfo(null)}>暂不下载</button><button className="primary-button" disabled={updateActionBusy} onClick={downloadAppUpdate}>{updateActionBusy ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />}下载更新</button></div></div></div> : null}
+      {startupChangelogChecked && !changelog && updateInfo ? <div className="modal-backdrop"><div className="dialog update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-dialog-title"><div className="dialog-header"><div><h2 id="update-dialog-title">{updateInfo.upgradeToStable20 ? '升级到 ModMind 2.0 正式版' : '发现新版本'}</h2><p>ModMind {updateInfo.latestVersion} 已发布</p></div><CloudDownload size={21} /></div><p className="recovery-copy">当前版本为 {updateInfo.currentVersion}。安装包将在后台下载，期间可以收起下载悬浮窗继续工作。</p><div className="dialog-footer"><button className="secondary-button" disabled={updateActionBusy} onClick={() => setUpdateInfo(null)}>暂不下载</button><button className="primary-button" disabled={updateActionBusy} onClick={downloadAppUpdate}>{updateActionBusy ? <LoaderCircle className="spin" size={16} /> : <Download size={16} />}下载更新</button></div></div></div> : null}
       {startupChangelogChecked && !changelog && updateDownloadedOpen && appUpdateState.phase === 'downloaded' ? <div className="modal-backdrop"><div className="dialog update-dialog update-ready-dialog" role="dialog" aria-modal="true" aria-labelledby="update-ready-dialog-title"><div className="dialog-header"><div><h2 id="update-ready-dialog-title">更新已下载</h2><p>ModMind {appUpdateState.latestVersion} 已准备好</p></div><PackageOpen size={21} /></div><p className="recovery-copy">安装包已经校验完成。可以立即重启安装；选择稍后时，下次启动 ModMind 会自动进入安装。</p><div className="dialog-footer"><button className="secondary-button" disabled={updateActionBusy} onClick={() => setUpdateDownloadedOpen(false)}>稍后</button><button className="primary-button" disabled={updateActionBusy} onClick={installAppUpdate}>{updateActionBusy ? <LoaderCircle className="spin" size={16} /> : <RotateCcw size={16} />}重启并安装</button></div></div></div> : null}
-      {deviceAccountOpen ? <DeviceAccountDialog state={deviceState} remoteState={remoteState} busy={deviceBusy} remoteBusy={remoteBusy} onClose={() => setDeviceAccountOpen(false)} onAuthorize={() => void deviceAuthorize()} onCancel={() => void deviceCancel()} onDisconnect={() => void deviceDisconnect()} onRefresh={() => void deviceRefresh()} onOpenSite={deviceOpenSite} onRemoteToggle={() => void remoteToggle()} /> : null}
+      {deviceAccountOpen ? <DeviceAccountDialog state={deviceState} profile={accountProfile} remoteState={remoteState} busy={deviceBusy} remoteBusy={remoteBusy} onClose={() => setDeviceAccountOpen(false)} onAuthorize={() => void deviceAuthorize()} onCancel={() => void deviceCancel()} onDisconnect={() => void deviceDisconnect()} onRefresh={() => void deviceRefresh()} onOpenSite={deviceOpenSite} onRemoteToggle={() => void remoteToggle()} /> : null}
       {appDialogRequest ? <div className="modal-backdrop" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget && appDialogRequest.kind === 'info') resolveAppDialog(true) }}><div className="dialog interaction-dialog" role="dialog" aria-modal="true" aria-labelledby="app-dialog-title" aria-describedby="app-dialog-message" onMouseDown={event => event.stopPropagation()}><div className="dialog-header"><div><h2 id="app-dialog-title">{appDialogRequest.title}</h2><p id="app-dialog-message">{appDialogRequest.message}</p>{appDialogRequest.detail ? <p className="interaction-dialog-detail">{appDialogRequest.detail}</p> : null}</div><Info size={20} aria-hidden="true" /></div><div className="dialog-footer">{appDialogRequest.kind === 'confirm' ? <button className="secondary-button" type="button" onClick={() => resolveAppDialog(false)}>{appDialogRequest.cancelLabel ?? '取消'}</button> : null}<button className="primary-button" type="button" onClick={() => resolveAppDialog(true)}>{appDialogRequest.confirmLabel ?? '知道了'}</button></div></div></div> : null}
       {confirmDialog}
       {promptDialog}

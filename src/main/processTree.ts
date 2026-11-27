@@ -1,4 +1,5 @@
-import { execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process'
+import path from 'node:path'
 
 const owned = new Map<ChildProcess, number>()
 const stopping = new WeakMap<ChildProcess, Promise<void>>()
@@ -52,17 +53,19 @@ function groupExists(child: ChildProcess): boolean {
   }
 }
 
-export function terminateProcessTree(child: ChildProcess, options: { gracefulTimeoutMs?: number } = {}): Promise<void> {
+export function terminateProcessTree(child: ChildProcess, options: { gracefulTimeoutMs?: number; windowsTimeoutMs?: number } = {}): Promise<void> {
   const active = stopping.get(child)
   if (active) return active
   const task = (async () => {
     if (!child.pid || child.pid <= 1 || child.pid === process.pid) return
     if (process.platform === 'win32') {
       if (child.exitCode != null || child.signalCode != null) return
+      const taskkill = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe')
       await new Promise<void>((resolve, reject) => {
-        const killer = spawn('taskkill.exe', ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, stdio: 'ignore' })
-        killer.once('error', reject)
-        killer.once('close', (code) => code === 0 || child.exitCode != null || child.signalCode != null ? resolve() : reject(new Error(`taskkill exited with ${code}`)))
+        execFile(taskkill, ['/pid', String(child.pid), '/t', '/f'], { windowsHide: true, timeout: options.windowsTimeoutMs ?? 3_000 }, error => {
+          if (error && child.exitCode == null && child.signalCode == null) reject(error)
+          else resolve()
+        })
       })
       owned.delete(child)
       return

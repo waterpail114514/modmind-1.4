@@ -69,5 +69,6 @@ it('rejects too-old runtime Java and applies Velocity version boundaries', () =>
   const project: ProjectInfo = { name: 'Test', path: '', namespace: 'test', kind: 'server-plugin', loader: 'velocity', minecraftVersion: '4.1.1', createdAt: '' }
   expect(defaultServerProfile(project).javaVersion).toBe(25)
   expect(defaultServerProfile({ ...project, minecraftVersion: '3.4.0' }).javaVersion).toBe(17)
+  expect(defaultServerProfile({ ...project, minecraftVersion: '4.3.2-SNAPSHOT' })).toMatchObject({ version: '4.3.2-SNAPSHOT', javaVersion: 25 })
   expect(() => validateServerProfile(project, { ...defaultServerProfile(project), javaVersion: 21 })).toThrow('Java')
 })

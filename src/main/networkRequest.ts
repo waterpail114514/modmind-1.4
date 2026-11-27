@@ -1,5 +1,6 @@
-import { Agent, ProxyAgent, request, fetch as undiciFetch, FormData as UndiciFormData, type RequestInit as UndiciRequestInit } from 'undici'
+import { Agent, ProxyAgent, type Dispatcher, interceptors, request, fetch as undiciFetch, FormData as UndiciFormData, type RequestInit as UndiciRequestInit } from 'undici'
 import { setTimeout as delay } from 'node:timers/promises'
+import { mcimMetadataSources } from './mcimMirror'
 
 export interface FetchTextOptions {
   timeoutMs?: number
@@ -25,21 +26,53 @@ export function retryAfterDelay(value: string | null, fallback: number, now = Da
  * congested networks. A single attempt makes the whole feature fail; short
  * backoff retries recover most of those failures.
  */
-export async function fetchJsonWithRetry<T>(url: string, init?: { headers?: Record<string, string>; signal?: AbortSignal; attempts?: number }): Promise<T> {
-  const text = await fetchTextWithRetry(url, init)
-  return JSON.parse(text) as T
+export async function fetchJsonWithRetry<T>(url: string, init?: Omit<FetchTextOptions, 'method'>): Promise<T> {
+  const sources = mcimMetadataSources(url, init?.headers)
+  for (const [index, source] of sources.entries()) {
+    try {
+      return await fetchWithRetry(source.url, { ...init, headers: source.headers,
+        ...(sources.length > 1 ? { attempts: 1, timeoutMs: Math.min(init?.timeoutMs ?? 10_000, 10_000) } : {})
+      }, async response => parseNetworkJson<T>(await response.body.text(), response.headers.get('content-type')))
+    } catch (error) {
+      init?.signal?.throwIfAborted()
+      if (index === sources.length - 1) throw error
+    }
+  }
+  throw new Error('No metadata source available')
+}
+
+export function parseNetworkJson<T>(text: string, contentType?: string | null): T {
+  try { return JSON.parse(text) as T }
+  catch (cause) {
+    if (/\btext\/html\b/i.test(contentType ?? '') || /^\s*<(?:!doctype\s+html\b|html\b)/i.test(text)) {
+      throw new Error('下载源返回了网页，请检查校园网登录或网络连接后重试')
+    }
+    throw new Error('下载源返回了无效的 JSON', { cause })
+  }
 }
 
 export async function postJsonWithRetry<T>(url: string, body: unknown, init?: { headers?: Record<string, string>; signal?: AbortSignal }): Promise<T> {
-  const text = await fetchTextWithRetry(url, {
-    ...init,
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) }
-  }, JSON.stringify(body))
-  return JSON.parse(text) as T
+  const sources = mcimMetadataSources(url, init?.headers)
+  for (const [index, source] of sources.entries()) {
+    try {
+      const text = await fetchTextWithRetry(source.url, { ...init, method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...source.headers },
+        ...(sources.length > 1 ? { attempts: 1, timeoutMs: 10_000 } : {})
+      }, JSON.stringify(body))
+      return parseNetworkJson<T>(text)
+    } catch (error) {
+      init?.signal?.throwIfAborted()
+      if (index === sources.length - 1) throw error
+    }
+  }
+  throw new Error('No metadata source available')
 }
 
 export async function fetchTextWithRetry(url: string, options: FetchTextOptions = {}, body?: string): Promise<string> {
+  return await fetchWithRetry(url, options, response => response.body.text(), body)
+}
+
+async function fetchWithRetry<T>(url: string, options: FetchTextOptions, read: (response: ProxiedResponse) => Promise<T>, body?: string): Promise<T> {
   const attempts = Math.min(Math.max(options.attempts ?? DEFAULT_ATTEMPTS, 1), 5)
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   let lastError: unknown
@@ -63,7 +96,7 @@ export async function fetchTextWithRetry(url: string, options: FetchTextOptions 
           retryable = response.statusCode >= 500 || [408, 425, 429].includes(response.statusCode)
           throw new Error(`${url} returned HTTP ${response.statusCode}`)
         }
-        return await response.body.text()
+        return await read(response)
       } finally { disposeResponseBody(response) }
     } catch (error) {
       lastError = error
@@ -196,7 +229,20 @@ async function requestRoute(url: string): Promise<{ dispatcher: Agent | ProxyAge
 /** Fetch-compatible streaming transport for AI/media requests using the same
  * configured proxy policy as managed downloads. Unlike the process global fetch,
  * this does not silently bypass the application's selected proxy. */
-export async function networkFetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
+export type ProxiedFetch = (input: string | URL, init?: RequestInit) => Promise<Response>
+
+// A connection timeout occurs before Undici writes the request on that hop.
+export function retryImageConnection(dispatcher: Dispatcher, signal?: AbortSignal | null): Dispatcher {
+  return dispatcher.compose(interceptors.retry({
+    statusCodes: [],
+    retry(error, { state }, callback) {
+      const timedOut = (error as NodeJS.ErrnoException).code === 'UND_ERR_CONNECT_TIMEOUT'
+      callback(timedOut && state.counter === 1 && !signal?.aborted ? null : error)
+    }
+  }))
+}
+
+export async function networkFetch(input: string | URL, init: RequestInit = {}, options?: { retryImageConnection?: boolean }): Promise<Response> {
   init.signal?.throwIfAborted()
   const url = input.toString()
   const { dispatcher } = await requestRoute(url)
@@ -211,7 +257,8 @@ export async function networkFetch(input: string | URL, init: RequestInit = {}):
     }
     body = form as unknown as FormData
   }
-  return await undiciFetch(url, { ...init, body, dispatcher } as UndiciRequestInit) as unknown as Response
+  const transport = options?.retryImageConnection ? retryImageConnection(dispatcher, init.signal) : dispatcher
+  return await undiciFetch(url, { ...init, body, dispatcher: transport } as UndiciRequestInit) as unknown as Response
 }
 
 export function proxyDispatcher(url?: string): ProxyAgent | undefined {

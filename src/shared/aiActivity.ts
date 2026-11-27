@@ -7,6 +7,7 @@ export interface AiActivity {
   completedAt?: string
   tool?: string
   command?: string
+  exitCode?: number
   detail?: string
   output?: string
   files?: Array<{ path: string; operation: 'create' | 'edit' | 'delete'; added?: number; removed?: number }>

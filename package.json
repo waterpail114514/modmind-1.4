@@ -1,6 +1,6 @@
 {
   "name": "modmind",
-  "version": "1.4.26",
+  "version": "1.4.31",
   "private": true,
   "description": "AI-assisted Minecraft mod development workspace",
   "main": "out/main/index.js",
@@ -30,9 +30,9 @@
     "version:patch": "npm version patch --no-git-tag-version",
     "predist:win": "node scripts/verify-ffmpeg.mjs --repair",
     "predist:win:unsigned": "node scripts/verify-ffmpeg.mjs --repair",
-    "dist:win": "npm run build && electron-builder --win --config.forceCodeSigning=true && node scripts/verify-release.mjs && node scripts/prepare-update-artifacts.mjs",
-    "dist:win:unsigned": "set CSC_IDENTITY_AUTO_DISCOVERY=false&& npm run build && electron-builder --win && node scripts/verify-release.mjs --allow-unsigned && node scripts/prepare-update-artifacts.mjs",
-    "dist:linux": "npm run build && electron-builder --linux AppImage zip",
+    "dist:win": "npm run build && electron-builder --win --publish never --config.forceCodeSigning=true && node scripts/verify-release.mjs && node scripts/prepare-update-artifacts.mjs",
+    "dist:win:unsigned": "set CSC_IDENTITY_AUTO_DISCOVERY=false&& npm run build && electron-builder --win --publish never && node scripts/verify-release.mjs --allow-unsigned && node scripts/prepare-update-artifacts.mjs",
+    "dist:linux": "npm run build && electron-builder --linux AppImage zip --publish never",
     "dist:mac": "npm run dist:mac:release",
     "dist:mac:unsigned": "npm run build && node scripts/build-macos.mjs --allow-unsigned",
     "verify:release": "node scripts/verify-release.mjs",
@@ -54,6 +54,7 @@
   "dependencies": {
     "@electron-toolkit/preload": "^3.0.2",
     "@electron-toolkit/utils": "^4.0.0",
+    "@lezer/java": "1.2.0",
     "@streamparser/json": "0.0.26",
     "@tonejs/midi": "^2.0.28",
     "@types/marked": "^6.0.0",
@@ -262,7 +263,7 @@
       "icon": "resources/icon.ico",
       "publish": {
         "provider": "generic",
-        "url": "https://etherup.cn-nb1.rains3.com/"
+        "url": "https://etherup.cn-nb1.rains3.com/releases/stable/"
       }
     },
     "nsis": {
@@ -296,6 +297,10 @@
       ],
       "icon": "resources/icon.png",
       "category": "Development"
+    },
+    "publish": {
+      "provider": "generic",
+      "url": "https://etherup.cn-nb1.rains3.com/releases/stable/"
     }
   },
   "overrides": {

@@ -1,0 +1,227 @@
+{
+  "query": {
+    "type": "object",
+    "properties": {
+      "operation": {
+        "type": "string",
+        "enum": [
+          "list",
+          "catalog"
+        ]
+      },
+      "id": {
+        "type": "string",
+        "description": "Optional project item or block ID to verify after saving"
+      }
+    },
+    "additionalProperties": false,
+    "required": [
+      "operation"
+    ]
+  },
+  "manage": {
+    "type": "object",
+    "properties": {
+      "operation": {
+        "type": "string",
+        "enum": [
+          "save",
+          "remove",
+          "edit-source"
+        ]
+      },
+      "definition": {
+        "type": "object",
+        "required": [
+          "item",
+          "revision"
+        ],
+        "additionalProperties": false,
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "item": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "id",
+              "kind",
+              "name",
+              "englishName",
+              "stackSize",
+              "durability",
+              "texture"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9_]{1,64}$"
+              },
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "item",
+                  "block",
+                  "sword",
+                  "pickaxe",
+                  "axe",
+                  "shovel",
+                  "hoe",
+                  "armor"
+                ]
+              },
+              "name": {
+                "type": "string"
+              },
+              "englishName": {
+                "type": "string"
+              },
+              "stackSize": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 99
+              },
+              "durability": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100000
+              },
+              "texture": {
+                "type": "string",
+                "description": "Resource location, e.g. minecraft:item/iron_ingot or minecraft:block/bricks"
+              },
+              "hardness": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 100,
+                "description": "Required for block"
+              },
+              "tier": {
+                "type": "string",
+                "enum": [
+                  "wood",
+                  "stone",
+                  "iron",
+                  "gold",
+                  "diamond",
+                  "netherite"
+                ]
+              },
+              "armorSlot": {
+                "type": "string",
+                "enum": [
+                  "helmet",
+                  "chestplate",
+                  "leggings",
+                  "boots"
+                ]
+              },
+              "armorMaterial": {
+                "type": "string",
+                "enum": [
+                  "leather",
+                  "chain",
+                  "iron",
+                  "gold",
+                  "diamond",
+                  "netherite"
+                ]
+              },
+              "attackDamage": {
+                "type": "number"
+              },
+              "attackSpeed": {
+                "type": "number"
+              }
+            }
+          }
+        }
+      },
+      "id": {
+        "type": "string"
+      },
+      "revision": {
+        "type": "integer",
+        "minimum": 0
+      },
+      "source": {
+        "type": "object",
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "baseline": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "baseline"
+        ],
+        "additionalProperties": false
+      },
+      "changes": {
+        "type": "object",
+        "minProperties": 1,
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "englishName": {
+            "type": "string",
+            "minLength": 1
+          },
+          "stackSize": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 99
+          }
+        }
+      }
+    },
+    "required": [
+      "operation"
+    ],
+    "additionalProperties": false,
+    "oneOf": [
+      {
+        "properties": {
+          "operation": {
+            "const": "save"
+          }
+        },
+        "required": [
+          "definition"
+        ]
+      },
+      {
+        "properties": {
+          "operation": {
+            "const": "remove"
+          }
+        },
+        "required": [
+          "id",
+          "revision"
+        ]
+      },
+      {
+        "properties": {
+          "operation": {
+            "const": "edit-source"
+          }
+        },
+        "required": [
+          "id",
+          "revision",
+          "source",
+          "changes"
+        ]
+      }
+    ]
+  }
+}

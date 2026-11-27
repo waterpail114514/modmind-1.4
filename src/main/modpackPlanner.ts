@@ -145,7 +145,7 @@ function allPlanEntries(plan: Pick<ModpackPlan, 'required' | 'optional' | 'depen
   return [...plan.required, ...plan.optional, ...(plan.dependencies ?? [])]
 }
 
-export async function planMods(registry: ModProviderRegistry, project: ProjectInfo, concept: ModpackConcept, mcmod?: McmodQueryProvider, signal?: AbortSignal): Promise<ModpackPlan> {
+export async function planMods(registry: ModProviderRegistry, project: ProjectInfo, concept: ModpackConcept, mcmod?: McmodQueryProvider, signal?: AbortSignal, installed: PlannedMod[] = []): Promise<ModpackPlan> {
   const maxMods = Math.max(1, Math.min(concept.maxMods ?? 200, 500))
   const required = [...new Set((concept.required ?? []).map((value) => value.trim()).filter(Boolean))].slice(0, maxMods)
   const optional = [...new Set((concept.optional ?? []).map((value) => value.trim()).filter(Boolean))].slice(0, Math.max(0, maxMods - required.length))
@@ -164,7 +164,7 @@ export async function planMods(registry: ModProviderRegistry, project: ProjectIn
     optionalPlan.push(await planEntry(registry, { request: selected.name || selected.projectId, projectId: selected.projectId, provider: selected.provider, versionId: selected.versionId, blocking: false }, project, excluded, concept.providers))
   }
 
-  const selected = [...requiredPlan, ...optionalPlan].filter((entry) => entry.selected)
+  const selected = [...requiredPlan, ...optionalPlan, ...installed].filter((entry) => entry.selected)
   const seen = new Map<string, string>()
   const selectedVersionIds = new Map<string, string>()
   const conflicts: string[] = []
@@ -189,6 +189,7 @@ export async function planMods(registry: ModProviderRegistry, project: ProjectIn
 
   const visited = new Set<string>()
   while (pending.length && dependencyPlan.length < maxMods) {
+    signal?.throwIfAborted()
     const next = pending.shift()!
     const key = dependencyKey(next.dependency)
     if (visited.has(key)) {
@@ -219,6 +220,12 @@ export async function planMods(registry: ModProviderRegistry, project: ProjectIn
     }
   }
   if (pending.length) conflicts.push(`dependency resolution exceeded the ${maxMods} mod limit`)
+
+  for (const entry of [...selected, ...dependencyPlan]) {
+    for (const dependency of selectedDependencies(entry)) {
+      if (dependency.kind === 'incompatible' && seen.has(dependencyKey(dependency))) conflicts.push(`${entry.request} is incompatible with ${dependencyKey(dependency)}`)
+    }
+  }
 
   const unresolvedEntries = [...requiredPlan, ...optionalPlan, ...dependencyPlan].filter((entry) => !entry.selected)
   const manualRequired: McmodManualRequirement[] = []

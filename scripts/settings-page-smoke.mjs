@@ -175,7 +175,7 @@ try {
   await app.evaluate(() => { globalThis.settingsSmoke.failImage = false })
 
   const aiSection = page.locator('#settings-ai')
-  await aiSection.getByRole('button', { name: '本机 Codex', exact: true }).click()
+  await aiSection.getByRole('button', { name: '自定义 API', exact: true }).click()
   const codexModel = aiSection.getByRole('combobox', { name: '模型', exact: true })
   await codexModel.waitFor()
   await page.waitForFunction(() => document.querySelector('#settings-ai .beginner-model-control select')?.value === 'deepseek-chat')

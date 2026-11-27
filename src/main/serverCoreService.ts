@@ -80,7 +80,7 @@ export async function serverCoreBuilds(core: ServerCore, version: string, signal
 
 export function defaultServerProfile(project: ProjectInfo): ServerProfile {
   const core = isServerPluginPlatform(project.loader) ? project.loader : 'paper'
-  return { core, version: project.minecraftVersion.replace(/-SNAPSHOT$/, ''), javaVersion: javaFor(core, project.minecraftVersion), memoryMb: 2048, port: core === 'velocity' ? 25577 : 25565, onlineMode: false, eulaAccepted: true }
+  return { core, version: project.minecraftVersion, javaVersion: javaFor(core, project.minecraftVersion), memoryMb: 2048, port: core === 'velocity' ? 25577 : 25565, onlineMode: false, eulaAccepted: true }
 }
 
 export function validateServerProfile(project: ProjectInfo, input: ServerProfile): ServerProfile {

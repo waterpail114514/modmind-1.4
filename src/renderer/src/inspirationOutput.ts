@@ -448,7 +448,7 @@ function* replayInspirationSteps(messages: InspirationChatMessage[], events: Con
     }
     if (event.kind === 'answer') { result.answer({ ...event, turnId, sequence: record.sequence }); continue }
     if ((event.kind === 'error' || event.kind === 'warning') && event.terminal === true) {
-      const status = event.kind === 'warning' ? event.notice?.key === 'context-stall' ? 'warning' as const : 'cancelled' as const : 'error' as const
+      const status = event.kind === 'warning' ? ['context-stall', 'quota-charge-anomaly'].includes(event.notice?.key ?? '') ? 'warning' as const : 'cancelled' as const : 'error' as const
       const failed: InspirationChatMessage = {
         ...(node ? node!.message : { role: 'assistant' as const, id: `${turnId}:assistant`, turnId }),
         content: event.content, notice: event.notice, status, isFinal: true, sessionId: event.sessionId, time: event.time, sequence: record.sequence
@@ -559,7 +559,7 @@ export function settleInspirationFailure(
 ): InspirationChatMessage[] {
   return settleInspirationReply(messages, sessionId, '', failure, createId).map(message =>
     message.sessionId === sessionId && message.isFinal && message.content === failure
-      ? { ...message, notice: aiNoticeDetails('error', failure), ...(/连续整理上下文/.test(failure) ? { status: 'warning' as const } : {}) }
+      ? { ...message, notice: aiNoticeDetails('error', failure), ...(/连续整理上下文|检测到异常扣费/.test(failure) ? { status: 'warning' as const } : {}) }
       : message)
 }
 

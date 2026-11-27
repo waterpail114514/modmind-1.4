@@ -9,6 +9,9 @@ export function presentLegacyAiNotice(content: string, advisory = false): string
 
 /** Curated explanations only: never put provider payloads or credentials in the UI. */
 export function aiNoticeDetails(kind: 'warning' | 'retry' | 'error', content: string): AiNotice {
+  if (/检测到异常扣费/.test(content)) return {
+    key: 'quota-charge-anomaly', detail: `${/十分钟内/.test(content) ? '十分钟内至少三次扣费各超过 ◈30，且占该时段扣费的 70% 以上' : '一分钟内出现两次各超过 ◈30 的 ModMind 额度扣费'}，已自动暂停。当前修改和会话已保留；请停止此任务或换个对话后再试。`
+  }
   if (kind === 'retry') return {
     key: 'retry', detail: '正在尝试恢复本次任务，无需重复发送。可以等待，也可以停止后调整模型或线路。重试过程已记录在诊断日志中。'
   }

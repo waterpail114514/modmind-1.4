@@ -43,16 +43,19 @@
     "id",
     "decision"
   ],
+  "ai:updateModelSelection": ["selection", "target"],
   "ai:resumeRecovery": [
     "projectPath",
     "conversationId",
-    "features"
+    "features",
+    "modelSelection"
   ],
   "ai:switchBackend": [
     "requestedBackend",
     "projectPath",
     "sessionScope",
-    "switchId"
+    "switchId",
+    "modelSelection"
   ],
   "ai:validateAttachments": [
     "attachments",
@@ -300,6 +303,9 @@
   "diagnostics:readState": [
     "limit"
   ],
+  "diagnostics:savePageSnapshot": [
+    "page"
+  ],
   "downloads:cancel": [
     "id"
   ],
@@ -316,6 +322,9 @@
     "kind",
     "configuration"
   ],
+  "external-agents:deleteProfile": [
+    "id"
+  ],
   "external-agents:history": [
     "kind"
   ],
@@ -327,6 +336,15 @@
   ],
   "external-agents:openDocs": [
     "kind"
+  ],
+  "external-agents:saveProfile": [
+    "input"
+  ],
+  "external-agents:setActiveProfile": [
+    "id"
+  ],
+  "external-agents:testConnection": [
+    "input"
   ],
   "git:addRemote": [
     "name",

@@ -87,6 +87,7 @@ function ModRelationshipsPane({ project, beginner, onFilesChanged, onDecompile }
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
   const [review, setReview] = useState<AddonImportReview | null>(null)
+  const [importError, setImportError] = useState('')
   const [choices, setChoices] = useState<Record<string, ImportChoice>>({})
   const [mcmodCaptcha, setMcmodCaptcha] = useState<{ sessionId: string; captchaDataUrl: string; attemptsRemaining: number } | null>(null)
   const [mcmodCaptchaInput, setMcmodCaptchaInput] = useState('')
@@ -178,7 +179,7 @@ function ModRelationshipsPane({ project, beginner, onFilesChanged, onDecompile }
 
   const beginImport = async (): Promise<void> => {
     if (busy) return
-    setBusy('import'); setNotice('')
+    setBusy('import'); setNotice(''); setImportError('')
     try {
       const next = await window.modmind.production.relationships.beginImport()
       if (!next) return
@@ -189,24 +190,26 @@ function ModRelationshipsPane({ project, beginner, onFilesChanged, onDecompile }
 
   const cancelImport = async (): Promise<void> => {
     if (review) await window.modmind.production.relationships.cancelImport(review.batchId).catch(() => undefined)
-    setReview(null); setChoices({})
+    setReview(null); setChoices({}); setImportError('')
   }
 
   const confirmImport = async (): Promise<void> => {
     if (!review || busy) return
     const selections: AddonImportSelection[] = review.items.map((item) => {
       const choice = choices[item.id]
+      if (choice?.value === 'skip') return { itemId: item.id, role: choice.role, skip: true }
       if (choice?.value === 'private') return { itemId: item.id, role: choice.role, privateMod: true }
       const match = importMatches(review, item.id).find((entry) => matchValue(entry) === choice?.value)
       return { itemId: item.id, role: choice?.role ?? 'required', ...(match ? { match } : {}) }
     })
-    if (selections.some((entry) => !entry.match && !entry.privateMod)) { setNotice('请处理列表中的每个 JAR'); return }
-    setBusy('confirm-import'); setNotice('')
+    if (selections.some((entry) => !entry.match && !entry.privateMod && !entry.skip)) { setImportError('请处理列表中的每个 JAR'); return }
+    if (selections.every(entry => entry.skip)) { setImportError('请至少选择一个要加入的模组'); return }
+    setBusy('confirm-import'); setNotice(''); setImportError('')
     try {
       const next = await window.modmind.production.relationships.confirmImport(review.batchId, selections)
       setReview(null); setChoices({})
-      await changed(next, `已识别并加入 ${selections.length} 个目标模组`)
-    } catch (error) { setNotice(errorMessage(error)) } finally { setBusy('') }
+      await changed(next, `已识别并加入 ${selections.filter(entry => !entry.skip).length} 个目标模组`)
+    } catch (error) { setImportError(errorMessage(error)) } finally { setBusy('') }
   }
 
   const linkProject = async (): Promise<void> => {
@@ -284,7 +287,7 @@ function ModRelationshipsPane({ project, beginner, onFilesChanged, onDecompile }
       </div>
     </section>
 
-    {review ? createPortal(<div className="modal-backdrop addon-import-backdrop" role="presentation" onMouseDown={() => { if (!busy) void cancelImport() }}><div className="dialog addon-import-dialog" role="dialog" aria-modal="true" aria-labelledby="addon-import-title" onMouseDown={(event) => event.stopPropagation()}><div className="dialog-header"><div><h2 id="addon-import-title">确认导入的模组</h2><p>{review.items.length} 个 JAR 已完成批量识别</p></div><button className="icon-button" title="关闭" disabled={Boolean(busy)} onClick={() => void cancelImport()}><X size={18} /></button></div><div className="addon-import-list">{review.items.map((item) => { const available = importMatches(review, item.id); const choice = choices[item.id] ?? { role: 'required' as const, value: '' }; return <div className="addon-import-row" key={item.id}><div><strong>{item.detectedName}</strong><small>{item.fileName} · {item.detectedVersion} · {formatBytes(item.size)}</small></div><select aria-label={`${item.fileName} 的识别结果`} value={choice.value} onChange={(event) => setChoices((current) => ({ ...current, [item.id]: { ...choice, value: event.target.value } }))}><option value="">选择匹配结果</option>{available.map((match) => <option key={matchValue(match)} value={matchValue(match)}>{match.exact ? '准确匹配' : '候选'}：{match.name} {match.versionName} · {providerLabel(match.provider)}</option>)}<option value="private">私人或定制模组</option></select><select aria-label={`${item.fileName} 的关系`} value={choice.role} onChange={(event) => setChoices((current) => ({ ...current, [item.id]: { ...choice, role: event.target.value as AddonRelationshipRole } }))}><option value="required">主要目标</option><option value="optional">可选联动</option><option value="test">仅测试</option></select>{item.warnings.length ? <span className="addon-import-warning">{item.warnings.join('；')}</span> : <span className="addon-import-ok"><Check size={12} />{item.match?.exact ? '文件指纹已确认' : '等待确认'}</span>}</div> })}</div><div className="dialog-footer"><span>{review.items.length} 个文件等待确认</span><div><button className="secondary-button" disabled={Boolean(busy)} onClick={() => void cancelImport()}>取消</button><button className="primary-button" disabled={Boolean(busy) || review.items.some((item) => !choices[item.id]?.value)} onClick={() => void confirmImport()}>{busy === 'confirm-import' ? <LoaderCircle className="spin" size={15} /> : <Check size={15} />}确认并加入</button></div></div></div></div>, document.querySelector('.app-shell') ?? document.body) : null}
+    {review ? createPortal(<div className="modal-backdrop addon-import-backdrop" role="presentation" onMouseDown={() => { if (!busy) void cancelImport() }}><div className="dialog addon-import-dialog" role="dialog" aria-modal="true" aria-labelledby="addon-import-title" onMouseDown={(event) => event.stopPropagation()}><div className="dialog-header"><div><h2 id="addon-import-title">确认导入的模组</h2><p>{review.items.length} 个 JAR 已完成批量识别</p></div><button className="icon-button" title="关闭" disabled={Boolean(busy)} onClick={() => void cancelImport()}><X size={18} /></button></div>{importError ? <div className="addon-import-error" role="alert">{importError}</div> : null}<div className="addon-import-list">{review.items.map((item) => { const available = importMatches(review, item.id); const choice = choices[item.id] ?? { role: 'required' as const, value: '' }; return <div className="addon-import-row" key={item.id}><div><strong>{item.detectedName}</strong><small>{item.fileName} · {item.detectedVersion} · {formatBytes(item.size)}</small></div><select aria-label={`${item.fileName} 的识别结果`} value={choice.value} onChange={(event) => setChoices((current) => ({ ...current, [item.id]: { ...choice, value: event.target.value } }))}><option value="">选择匹配结果</option>{available.map((match) => <option key={matchValue(match)} value={matchValue(match)}>{match.exact ? '准确匹配' : '候选'}：{match.name} {match.versionName} · {providerLabel(match.provider)}</option>)}<option value="private">私人或定制模组</option><option value="skip">本次跳过</option></select><select aria-label={`${item.fileName} 的关系`} value={choice.role} onChange={(event) => setChoices((current) => ({ ...current, [item.id]: { ...choice, role: event.target.value as AddonRelationshipRole } }))}><option value="required">主要目标</option><option value="optional">可选联动</option><option value="test">仅测试</option></select>{item.warnings.length ? <span className="addon-import-warning">{item.warnings.join('；')}</span> : <span className="addon-import-ok"><Check size={12} />{item.match?.exact ? '文件指纹已确认' : '等待确认'}</span>}</div> })}</div><div className="dialog-footer"><span>{review.items.filter(item => choices[item.id]?.value !== 'skip').length} 个将加入{review.items.some(item => choices[item.id]?.value === 'skip') ? `，${review.items.filter(item => choices[item.id]?.value === 'skip').length} 个跳过` : ''}</span><div><button className="secondary-button" disabled={Boolean(busy)} onClick={() => void cancelImport()}>取消</button><button className="primary-button" disabled={Boolean(busy) || review.items.every(item => choices[item.id]?.value === 'skip') || review.items.some((item) => !choices[item.id]?.value)} onClick={() => void confirmImport()}>{busy === 'confirm-import' ? <LoaderCircle className="spin" size={15} /> : <Check size={15} />}确认并加入</button></div></div></div></div>, document.querySelector('.app-shell') ?? document.body) : null}
     {mcmodCaptcha ? createPortal(<div className="modal-backdrop" role="presentation"><div className="dialog" role="dialog" aria-modal="true"><div className="dialog-header"><h2>MC百科验证码</h2><button className="icon-button" onClick={() => setMcmodCaptcha(null)}><X size={18} /></button></div><div className="dialog-body"><img src={mcmodCaptcha.captchaDataUrl} alt="MC百科验证码" style={{ maxWidth: '100%' }} /><input value={mcmodCaptchaInput} onChange={(event) => setMcmodCaptchaInput(event.target.value)} placeholder="输入验证码" autoFocus /><div className="dialog-footer"><span>剩余尝试 {mcmodCaptcha.attemptsRemaining} 次</span><div><button className="secondary-button" onClick={() => void refreshMcmodCaptcha()}><RefreshCw size={14} />换一张</button><button className="primary-button" disabled={!mcmodCaptchaInput.trim()} onClick={() => void submitMcmodCaptcha()}><Check size={14} />提交并加入</button></div></div></div></div></div>, document.querySelector('.app-shell') ?? document.body) : null}
     {dialog}
   </div>

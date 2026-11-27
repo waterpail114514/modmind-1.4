@@ -1,8 +1,10 @@
+import { sameApiBaseUrl } from '../shared/apiConnection'
+import { synchronizeCodexProfiles } from './codexProfiles'
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
 import ts from 'typescript'
 import { expect, it, vi } from 'vitest'
-import { normalizeModelAutoCompactTokenLimits, normalizeModelContextWindows } from '../shared/modelContext'
+import { normalizeModelAutoCompactTokenLimits, normalizeModelContextWindows, normalizeDeclaredModelContextWindows } from '../shared/modelContext'
 import { isReasoningEffort, normalizeReasoningEffortOptions, selectedReasoningEfforts } from '../shared/modelReasoning'
 import { mergeAgentSettingsPatch } from '../shared/agentSettingsPatch'
 
@@ -11,12 +13,12 @@ function fixture() {
   const fn = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'saveAgentSettings')!
   let stored: any = { externalAgents: { codex: { mode: 'hosted', baseUrl: 'invalid-old-url', model: 'manual', modelAutoCompactTokenLimits: { manual: 99999999 } } }, encryptedAgentKeys: { codex: 'old-encrypted-key' } }
   const state: any = {
-    Promise, JSON, Error, console, Buffer,
-    agentSettingsWriteTail: Promise.resolve(),
+    Promise, JSON, Error, console, Buffer, sameApiBaseUrl, synchronizeCodexProfiles, LEGACY_CODEX_PROFILE_ID: 'legacy-codex',
+    activeAiRuns: new Map(), agentSettingsWriteTail: Promise.resolve(),
     fs: { readFile: async () => JSON.stringify(stored) }, settingsFile: () => 'settings.json',
     normalizeAgentApprovalMode: (value: any) => value, normalizeNetworkProxyUrl: (value: any) => value,
     normalizeJavaPreferences: (value: any) => value, normalizeAppearance: () => ({}),
-    normalizeModelContextWindows, normalizeModelAutoCompactTokenLimits, normalizeReasoningEffortOptions, isReasoningEffort, selectedReasoningEfforts,
+    normalizeModelContextWindows, normalizeModelAutoCompactTokenLimits, normalizeDeclaredModelContextWindows, normalizeReasoningEffortOptions, isReasoningEffort, selectedReasoningEfforts,
     validateCodexAutoCompactTokenLimit: vi.fn(() => { throw new Error('invalid old model threshold') }),
     reasoningSelectionEffort: vi.fn(),
     safeStorage: { isEncryptionAvailable: () => true, encryptString: (key: string) => Buffer.from(key) },
@@ -46,6 +48,30 @@ it('still validates explicitly edited model preferences', async () => {
   expect(state.writeAgentSettingsAtomically).not.toHaveBeenCalled()
 })
 
+it('checks every stored threshold against the window the runtime will actually resolve', async () => {
+  const { state, readStored } = fixture()
+  const calls: unknown[][] = []
+  state.validateCodexAutoCompactTokenLimit.mockImplementation((...args: unknown[]) => { calls.push(args) })
+  const settings = readStored()
+  // The advertised window must reach the check: the runtime resolves it ahead of local tables,
+  // so omitting it here would accept a limit that the next run rejects (or reject a valid one).
+  await state.saveAgentSettings({
+    ...settings,
+    externalAgents: {
+      codex: {
+        ...settings.externalAgents.codex,
+        model: 'declared-model',
+        modelAutoCompactTokenLimits: { 'declared-model': 50000 },
+        declaredModelContextWindows: { 'declared-model': 65536 }
+      }
+    }
+  })
+  // Both thresholds are checked, each against its own model's advertised window.
+  expect(calls).toHaveLength(2)
+  expect(calls).toContainEqual(['declared-model', expect.objectContaining({ declaredContextWindow: 65536 }), 50000])
+  expect(calls).toContainEqual(['manual', expect.objectContaining({ declaredContextWindow: undefined }), 99999999])
+})
+
 it('does not let an old invalid context threshold block changes to reasoning or unrelated preferences', async () => {
   const { state, readStored } = fixture()
   const settings = readStored()
@@ -70,4 +96,16 @@ it('recovers the write queue after a disk failure', async () => {
   state.writeAgentSettingsAtomically.mockRejectedValueOnce(new Error('disk full'))
   await expect(state.saveAgentSettings(readStored(), false)).rejects.toThrow('disk full')
   await expect(state.saveAgentSettings({ ...readStored(), darkMode: true }, false)).resolves.toHaveProperty('darkMode', true)
+})
+
+it('keeps the running model override on catalog metadata refresh and applies an explicit default change', async () => {
+  const { state, readStored } = fixture()
+  const liveSelection = { update: vi.fn(), refresh: vi.fn() }
+  state.activeAiRuns.set('running', { backend: 'codex', liveSelection })
+  const settings = readStored()
+  await state.saveAgentSettings({ ...settings, externalAgents: { codex: { ...settings.externalAgents.codex, declaredModelContextWindows: { manual: 131072 } } } }, false)
+  expect(liveSelection.update).not.toHaveBeenCalled()
+  expect(liveSelection.refresh).toHaveBeenCalledOnce()
+  await state.saveAgentSettings({ ...readStored(), externalAgents: { codex: { ...readStored().externalAgents.codex, model: 'chosen-model' } } }, false)
+  expect(liveSelection.update).toHaveBeenCalledWith({ model: 'chosen-model', reasoningLevel: 'auto' })
 })

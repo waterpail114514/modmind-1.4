@@ -15,8 +15,12 @@ vi.mock('electron', () => ({
 
 import { ImageStudioService } from './imageStudioService'
 import { diagnosticJournal } from './diagnosticLog'
+import { EventEmitter } from 'node:events'
+import { manualImageRequest } from './manualImageRequest'
+import { saveGeneratedImages } from './saveGeneratedImages'
 import type { ImageGenerationRequest } from '../shared/imageStudio'
 
+const fixturePng = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAACXBIWXMAAAPoAAAD6AG1e1JrAAAAD0lEQVQImWNgaGAAIQgFAA4OAgHj5clFAAAAAElFTkSuQmCC'
 const roots: string[] = []
 
 afterEach(async () => {
@@ -45,9 +49,34 @@ function generationRequest(overrides: Partial<ImageGenerationRequest> = {}): Ima
   return { prompt: 'A cat', style: 'free', size: '1024x1024', quality: 'low', moderation: 'auto', count: 1, background: 'auto', backgroundColor: '#ffffff', removeBackground: false, source: 'manual', ...overrides }
 }
 
+it.each([
+  ['UND_ERR_CONNECT_TIMEOUT', '连接图片供应商超时'],
+  ['UND_ERR_SOCKET', '与图片供应商的连接中断']
+])('reports the image provider connection failure %s without starting another job', async (code, message) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-connect-')); roots.push(root)
+  const lease = vi.fn(async () => ({ baseUrl: 'https://image.test/v1', apiKey: 'fixture', jobId: 'job', model: 'image-model', reservedCredits: 1 }))
+  const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease: lease })
+  const fetcher = vi.fn().mockRejectedValue(new TypeError('fetch failed', { cause: { code } }))
+  vi.stubGlobal('fetch', fetcher)
+  await expect(service.generate(generationRequest({ count: 2 }))).rejects.toThrow(message)
+  expect(lease).toHaveBeenCalledTimes(1)
+  expect(fetcher).toHaveBeenCalledTimes(1)
+})
+
+it('shows an actionable gateway timeout without rendering the HTML or resubmitting', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-gateway-')); roots.push(root)
+  const lease = vi.fn(async () => ({ baseUrl: 'https://image.test/v1', apiKey: 'fixture', jobId: 'job', model: 'image-model', reservedCredits: 1 }))
+  const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease: lease })
+  const fetcher = vi.fn(async () => new Response('<!DOCTYPE html><html>gateway timeout</html>', { status: 524 }))
+  vi.stubGlobal('fetch', fetcher)
+  await expect(service.generate(generationRequest({ count: 2 }))).rejects.toThrow('图片生成失败（HTTP 524）：图片供应商的网关等待响应超时，请先核对本次任务和额度记录。')
+  expect(fetcher).toHaveBeenCalledTimes(1)
+  expect(lease).toHaveBeenCalledTimes(1)
+})
+
 it('records the full bounded image refusal and request ID before formatting the short error', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-diagnostic-')); roots.push(root)
-  const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease: async () => ({ baseUrl: 'https://image.test/v1', apiKey: 'image-secret-fixture', jobId: 'job', reservedCredits: 1 }) })
+  const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease: async () => ({ baseUrl: 'https://image.test/v1', apiKey: 'image-secret-fixture', model: 'image-model', jobId: 'job', reservedCredits: 1 }) })
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ request_id: 'provider-image-id', error: { message: 'invalid size, image-secret-fixture', param: 'size' }, diagnostic_extra: 'provider-deep-cause' }), { status: 400, headers: { 'x-request-id': 'provider-header-id' } })))
   await expect(service.generate(generationRequest({model:'image-fixture'}))).rejects.toThrow('size')
   const text = JSON.stringify(diagnosticJournal.snapshot().filter(event => event.operation === 'http-response'))
@@ -72,7 +101,7 @@ describe('ImageStudioService hosted credential freshness', () => {
     })
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`
-    const getHostedLease = vi.fn(async () => ({ baseUrl: `${origin}/v1`, apiKey: 'fixture', jobId: 'job', reservedCredits: 1 }))
+    const getHostedLease = vi.fn(async () => ({ baseUrl: `${origin}/v1`, apiKey: 'fixture', model: 'image-model', jobId: 'job', reservedCredits: 1 }))
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     try {
       await expect(service.generate(generationRequest({ count: 3, model: 'images' }), 'agent', controller.signal)).rejects.toThrow()
@@ -82,7 +111,7 @@ describe('ImageStudioService hosted credential freshness', () => {
   })
   it('cancels an active request and does not acquire another image lease', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-cancel-')); roots.push(root)
-    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://image.test/v1', apiKey: 'fixture', jobId: 'job', reservedCredits: 1 }))
+    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://image.test/v1', apiKey: 'fixture', model: 'image-model', jobId: 'job', reservedCredits: 1 }))
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     const controller = new AbortController()
     vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
@@ -96,13 +125,13 @@ describe('ImageStudioService hosted credential freshness', () => {
 
   it('returns already generated image bytes if history replacement fails and preserves old history', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-history-failure-')); roots.push(root)
-    const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease: async () => ({ baseUrl: 'https://image.test/v1', apiKey: 'fixture', jobId: 'job', reservedCredits: 1 }) })
+    const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease: async () => ({ baseUrl: 'https://image.test/v1', apiKey: 'fixture', model: 'image-model', jobId: 'job', reservedCredits: 1 }) })
     const old = '[{"id":"previous"}]'; await fs.writeFile(path.join(root, 'image-studio-history.json'), old)
-    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: [{ b64_json: 'aW1hZ2U=' }] }))))
+    vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ data: [{ b64_json: fixturePng }] }))))
     vi.spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('disk blocked'), { code: 'EACCES' }))
     const result = await service.generate(generationRequest({ count: 3, model: 'images' }))
     expect(result.assets).toHaveLength(1)
-    expect(result.assets[0].dataUrl).toBe('data:image/png;base64,aW1hZ2U=')
+    expect(result.assets[0].dataUrl).toBe('data:image/png;base64,' + fixturePng)
     expect(result.error).toContain('历史记录保存失败')
     expect(fetch).toHaveBeenCalledTimes(1)
     expect(await fs.readFile(path.join(root, 'image-studio-history.json'), 'utf8')).toBe(old)
@@ -121,7 +150,7 @@ describe('ImageStudioService hosted credential freshness', () => {
       expect(url).toBe('https://synced.example.test/v1/images/generations')
       expect(init.headers).toMatchObject({ Authorization: 'Bearer synced-secret' })
       expect(JSON.parse(String(init.body)).model).toBe('synced-model')
-      return new Response(JSON.stringify({ data: [{ b64_json: Buffer.from('image').toString('base64') }] }))
+      return new Response(JSON.stringify({ data: [{ b64_json: fixturePng }] }))
     })
     vi.stubGlobal('fetch', fetchMock)
     expect((await service.getSettings()).syncedFromDevice).toBe(true)
@@ -152,7 +181,7 @@ describe('ImageStudioService hosted credential freshness', () => {
     const getHostedLease = vi.fn(async (request?: ImageGenerationRequest) => {
       expect(request?.count).toBe(1)
       events.push(`lease:${completed + 1}`)
-      return { baseUrl: `https://hosted-${completed + 1}.example.test/v1`, apiKey: `key-${completed + 1}`, jobId: `job-${completed + 1}`, reservedCredits: 1 }
+      return { baseUrl: `https://hosted-${completed + 1}.example.test/v1`, apiKey: `key-${completed + 1}`, model: 'image-model', jobId: `job-${completed + 1}`, reservedCredits: 1 }
     })
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     await service.saveSettings(settings(hosted ? '' : 'own-key'))
@@ -165,14 +194,11 @@ describe('ImageStudioService hosted credential freshness', () => {
         expect((init.body as FormData).get('n')).toBe('1')
         expect(await ((init.body as FormData).get('image') as Blob).text()).toBe('\0')
       } else expect(JSON.parse(String(init.body)).n).toBe(1)
-      const response = new Response()
-      response.json = async () => {
-        await Promise.resolve()
-        completed += 1
-        events.push(`complete:${index}`)
-        return { data: [{ b64_json: Buffer.from(`image-${index}`).toString('base64') }] }
-      }
-      return response
+      const sharp = (await import('sharp')).default
+      const png = await sharp({ create: { width: index, height: 1, channels: 3, background: 'green' } }).png().toBuffer()
+      completed += 1
+      events.push(`complete:${index}`)
+      return Response.json({ data: [{ b64_json: png.toString('base64') }] })
     })
     vi.stubGlobal('fetch', fetchMock)
     const result = await service.generate(generationRequest({ count: 5, ...(edit ? { referenceImage: 'data:image/png;base64,AA==' } : {}) }))
@@ -193,17 +219,17 @@ describe('ImageStudioService hosted credential freshness', () => {
     const getHostedLease = vi.fn(async () => {
       leases += 1
       if (leases === 2 && failure === 'lease') throw new Error('lease unavailable')
-      return { baseUrl: 'https://hosted.example.test/v1', apiKey: 'key', jobId: `job-${leases}`, reservedCredits: 1 }
+      return { baseUrl: 'https://hosted.example.test/v1', apiKey: 'key', model: 'image-model', jobId: `job-${leases}`, reservedCredits: 1 }
     })
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     await service.saveSettings(settings(''))
     const fetchMock = vi.fn(async () => leases === 2
       ? new Response(JSON.stringify({ error: { message: 'generation unavailable' } }), { status: 400 })
-      : new Response(JSON.stringify({ data: [{ b64_json: 'AA==' }] })))
+      : new Response(JSON.stringify({ data: [{ b64_json: fixturePng }] })))
     vi.stubGlobal('fetch', fetchMock)
     const result = await service.generate(generationRequest({ count: 5 }))
     expect(result.assets).toHaveLength(1)
-    expect(result.assets[0].dataUrl).toBe('data:image/png;base64,AA==')
+    expect(result.assets[0].dataUrl).toBe('data:image/png;base64,' + fixturePng)
     expect(result.error).toContain('已生成 1/5 张，第 2 张失败')
     expect(result.error).toContain(`${failure} unavailable`)
     expect(result.credits).toBe(1)
@@ -227,7 +253,7 @@ describe('ImageStudioService hosted credential freshness', () => {
       events.push(`lease:${current}`)
       await Promise.resolve()
       events.push(`ready:${current}`)
-      return { baseUrl: `https://hosted-${current}.example.test/v1`, apiKey: `temporary-${current}`, jobId: `job-${current}`, reservedCredits: 1 }
+      return { baseUrl: `https://hosted-${current}.example.test/v1`, apiKey: `temporary-${current}`, model: 'image-model', jobId: `job-${current}`, reservedCredits: 1 }
     })
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     await service.saveSettings(settings(''))
@@ -237,7 +263,7 @@ describe('ImageStudioService hosted credential freshness', () => {
       expect(init.headers).toMatchObject({ Authorization: `Bearer temporary-${leaseNumber}` })
       return leaseNumber === 2
         ? new Response(JSON.stringify({ error: 'expired key' }), { status: 401 })
-        : new Response(JSON.stringify({ data: [{ b64_json: 'AA==' }] }))
+        : new Response(JSON.stringify({ data: [{ b64_json: fixturePng }] }))
     })
     vi.stubGlobal('fetch', fetchMock)
     const request = generationRequest({ source, ...(edit ? { referenceImage: 'data:image/png;base64,AA==' } : {}) })
@@ -245,49 +271,48 @@ describe('ImageStudioService hosted credential freshness', () => {
     await expect(service.generate(request)).rejects.toThrow('HTTP 401')
     await expect(service.generate(request)).resolves.toMatchObject({ jobId: 'job-3', hosted: true })
     expect(getHostedLease).toHaveBeenCalledTimes(3)
-    expect(getHostedLease).toHaveBeenNthCalledWith(3, request, undefined)
+    expect(getHostedLease).toHaveBeenNthCalledWith(3, request, undefined, undefined)
     expect(fetchMock).toHaveBeenCalledTimes(3)
     expect(events).toEqual(['lease:1', 'ready:1', 'fetch:1', 'lease:2', 'ready:2', 'fetch:2', 'lease:3', 'ready:3', 'fetch:3'])
   })
 
-  it('refreshes credentials for each model lookup and again before generation', async () => {
+  it('reads hosted metadata without creating leases and acquires a lease only for generation', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-model-lease-'))
     roots.push(root)
     let leaseNumber = 0
     const getHostedLease = vi.fn(async () => {
       const current = ++leaseNumber
-      return { baseUrl: `https://hosted-${current}.example.test/v1`, apiKey: `temporary-${current}`, jobId: `job-${current}`, reservedCredits: 0 }
+      return { baseUrl: `https://hosted-${current}.example.test/v1`, apiKey: `temporary-${current}`, jobId: `job-${current}`, model: 'image-model', reservedCredits: 0 }
     })
-    const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
+    const getHostedImageProvider = vi.fn(async () => ({ available: true, model: 'server-image-model', provider: 'ls' }))
+    const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease, getHostedImageProvider })
     await service.saveSettings(settings(''))
     const fetchMock = vi.fn(async (url: string, init: RequestInit) => {
-      expect(url).toBe(`https://hosted-${leaseNumber}.example.test/v1/${leaseNumber < 3 ? 'models' : 'images/generations'}`)
+      expect(url).toBe(`https://hosted-${leaseNumber}.example.test/v1/images/generations`)
       expect(init.headers).toMatchObject({ Authorization: `Bearer temporary-${leaseNumber}` })
-      return new Response(JSON.stringify({ data: leaseNumber < 3 ? [{ id: 'image-model' }] : [{ b64_json: 'AA==' }] }))
+      return new Response(JSON.stringify({ data: [{ b64_json: fixturePng }] }))
     })
     vi.stubGlobal('fetch', fetchMock)
-    await service.capabilities()
-    await service.capabilities()
+    expect((await service.capabilities()).models).toEqual(['server-image-model'])
+    expect((await service.capabilities()).models).toEqual(['server-image-model'])
+    expect(getHostedLease).not.toHaveBeenCalled()
     await service.generate(generationRequest())
-    expect(getHostedLease).toHaveBeenCalledTimes(3)
-    expect(getHostedLease).toHaveBeenNthCalledWith(1)
-    expect(getHostedLease).toHaveBeenNthCalledWith(2)
-    expect(fetchMock).toHaveBeenCalledTimes(3)
+    expect(getHostedImageProvider).toHaveBeenCalledTimes(2)
+    expect(getHostedLease).toHaveBeenCalledTimes(1)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
   })
 
-  it.each(['models', 'generations', 'edits'] as const)('does not reuse a previous key when the next lease fails (%s)', async (operation) => {
+  it.each(['generations', 'edits'] as const)('does not reuse a previous key when the next lease fails (%s)', async (operation) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-lease-failure-'))
     roots.push(root)
     const getHostedLease = vi.fn()
-      .mockResolvedValueOnce({ baseUrl: 'https://hosted.example.test/v1', apiKey: 'old-key', jobId: 'job', reservedCredits: 0 })
+      .mockResolvedValueOnce({ baseUrl: 'https://hosted.example.test/v1', apiKey: 'old-key', jobId: 'job', model: 'image-model', reservedCredits: 0 })
       .mockRejectedValueOnce(new Error('lease unavailable'))
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     await service.saveSettings(settings(''))
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'image-model', b64_json: 'AA==' }] })))
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ data: [{ id: 'image-model', b64_json: fixturePng }] })))
     vi.stubGlobal('fetch', fetchMock)
-    const invoke = () => operation === 'models'
-      ? service.capabilities()
-      : service.generate(generationRequest(operation === 'edits' ? { referenceImage: 'data:image/png;base64,AA==' } : {}))
+    const invoke = () => service.generate(generationRequest(operation === 'edits' ? { referenceImage: 'data:image/png;base64,AA==' } : {}))
     await invoke()
     await expect(invoke()).rejects.toThrow('lease unavailable')
     expect(getHostedLease).toHaveBeenCalledTimes(2)
@@ -325,7 +350,7 @@ describe('ImageStudioService settings', () => {
   it.each([{ edit: false, hosted: false }, { edit: true, hosted: false }, { edit: false, hosted: true }, { edit: true, hosted: true }])('uses the saved model and falls back from empty base64 to URL ($edit, $hosted)', async ({ edit, hosted }) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-request-'))
     roots.push(root)
-    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://hosted.example.test/v1', apiKey: 'temporary-key', jobId: 'job', reservedCredits: 1 }))
+    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://hosted.example.test/v1', apiKey: 'temporary-key', model: 'image-model', jobId: 'job', reservedCredits: 1 }))
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     await service.saveSettings({ ...settings(hosted ? '' : 'test-key'), model: 'custom-provider-model' })
     const sharp = (await import('sharp')).default
@@ -339,15 +364,16 @@ describe('ImageStudioService settings', () => {
     expect(getHostedLease).toHaveBeenCalledTimes(hosted ? 1 : 0)
     expect(fetchMock.mock.calls[0][0]).toBe(`https://${hosted ? 'hosted' : 'images'}.example.test/v1/images/${edit ? 'edits' : 'generations'}`)
     const body = fetchMock.mock.calls[0][1].body
-    expect(edit ? body.get('model') : JSON.parse(body).model).toBe('custom-provider-model')
+    expect(edit ? body.get('model') : JSON.parse(body).model).toBe(hosted ? 'image-model' : 'custom-provider-model')
     expect(fetchMock.mock.calls[1][0]).toBe('https://images.example.test/result.png')
-    expect(result.assets[0]).toMatchObject({ model: 'custom-provider-model', dataUrl: `data:image/png;base64,${png.toString('base64')}` })
+    expect(result.assets[0]).toMatchObject({ model: hosted ? 'image-model' : 'custom-provider-model', dataUrl: `data:image/png;base64,${png.toString('base64')}` })
   })
 
-  it.each([false, true])('loads actual models with the appropriate credentials (hosted=%s)', async (hosted) => {
+  it('loads custom models with the user credentials', async () => {
+    const hosted = false
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-models-'))
     roots.push(root)
-    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://hosted.example.test/v1/', apiKey: 'temporary-key', jobId: 'job', reservedCredits: 0 }))
+    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://hosted.example.test/v1/', apiKey: 'temporary-key', jobId: 'job', model: 'image-model', reservedCredits: 0 }))
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     await service.saveSettings(settings(hosted ? '' : 'own-key'))
     const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 'gpt-image-2' }, { id: 'flux-pro' }, { id: 'gpt-image-2' }, { id: '' }, {}] })))
@@ -394,10 +420,10 @@ describe('Image Studio workbench and UI parity', () => {
     { hosted: false, source: 'agent' as const }, { hosted: true, source: 'agent' as const }
   ])('sends all references in each edit request (hosted=$hosted, source=$source)', async ({ hosted, source }) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-references-')); roots.push(root)
-    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://hosted.example.test/v1', apiKey: 'hosted-key', jobId: 'job', reservedCredits: 1 }))
+    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://hosted.example.test/v1', apiKey: 'hosted-key', model: 'image-model', jobId: 'job', reservedCredits: 1 }))
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     await service.saveSettings(settings(hosted ? '' : 'own-key'))
-    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ data: [{ b64_json: 'Aw==' }] })))
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ data: [{ b64_json: fixturePng }] })))
     vi.stubGlobal('fetch', fetchMock)
     const result = await service.generate(generationRequest({ count: 2, referenceImages: ['data:image/png;base64,AA==', 'data:image/jpeg;base64,AQI='] }), source)
     expect(result.assets).toHaveLength(2)
@@ -440,7 +466,7 @@ describe('Image Studio workbench and UI parity', () => {
     const fetchMock = vi.fn<typeof fetch>(async (input, init) => {
       if (String(input) !== 'https://images.example.test/v1/images/edits') return originalFetch(input, init)
       requests.push(init!.body as FormData)
-      return new Response(JSON.stringify({ data: [{ b64_json: 'Aw==' }] }))
+      return new Response(JSON.stringify({ data: [{ b64_json: fixturePng }] }))
     })
     vi.stubGlobal('fetch', fetchMock)
     const noop = async () => ({})
@@ -472,7 +498,7 @@ describe('Image Studio workbench and UI parity', () => {
           expect(requests).toHaveLength(1)
         } else {
           expect(result.result.isError).not.toBe(true)
-          expect(result.result.content).toContainEqual({ type: 'image', mimeType: 'image/png', data: 'Aw==' })
+          expect(result.result.content).toContainEqual({ type: 'image', mimeType: 'image/png', data: fixturePng })
           expect(requests).toHaveLength(1)
           const files = requests[0].getAll('image[]') as File[]
           expect(await Promise.all(files.map(async file => [...new Uint8Array(await file.arrayBuffer())]))).toEqual([[0], [1, 2]])
@@ -519,16 +545,16 @@ describe('Image Studio workbench and UI parity', () => {
 
   it.each([false, true])('uses the same configuration and parameters for both sources (hosted=%s)', async hosted => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-parity-')); roots.push(root)
-    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://hosted.example.test/v1', apiKey: 'hosted-key', jobId: 'job', reservedCredits: 1 }))
+    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://hosted.example.test/v1', apiKey: 'hosted-key', model: 'image-model', jobId: 'job', reservedCredits: 1 }))
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
     await service.saveSettings(settings(hosted ? '' : 'own-key'))
-    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ data: [{ b64_json: 'AA==' }] })))
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ data: [{ b64_json: fixturePng }] })))
     vi.stubGlobal('fetch', fetchMock)
     const input = generationRequest({ model: 'override-model', size: '1536x1024', quality: 'high', moderation: 'low', count: 2, background: 'solid', backgroundColor: '#123456', referenceImage: 'data:image/png;base64,AA==' })
     for (const source of ['manual', 'agent'] as const) {
       const result = await service.generate(input, source)
       expect(result.assets).toHaveLength(2)
-      expect(result.assets[0]).toMatchObject({ model: 'override-model', size: '1536x1024', quality: 'high', hosted })
+      expect(result.assets[0]).toMatchObject({ model: hosted ? 'image-model' : 'override-model', size: '1536x1024', quality: 'high', hosted })
     }
     expect(getHostedLease).toHaveBeenCalledTimes(hosted ? 4 : 0)
     expect(fetchMock).toHaveBeenCalledTimes(4)
@@ -536,7 +562,7 @@ describe('Image Studio workbench and UI parity', () => {
       expect(url).toBe(`https://${hosted ? 'hosted' : 'images'}.example.test/v1/images/edits`)
       expect(new Headers(init.headers).get('Authorization')).toBe(`Bearer ${hosted ? 'hosted-key' : 'own-key'}`)
       const body = init.body as FormData
-      expect(Object.fromEntries(['model', 'size', 'quality', 'moderation', 'n'].map(key => [key, body.get(key)]))).toEqual({ model: 'override-model', size: '1536x1024', quality: 'high', moderation: 'low', n: '1' })
+      expect(Object.fromEntries(['model', 'size', 'quality', 'moderation', 'n'].map(key => [key, body.get(key)]))).toEqual({ model: hosted ? 'image-model' : 'override-model', size: '1536x1024', quality: 'high', moderation: 'low', n: '1' })
       expect(body.get('prompt')).toBe('Flat solid #123456 background. A cat')
     }
     expect((await service.getSettings()).model).toBe('image-model')
@@ -547,7 +573,7 @@ describe('Image Studio workbench and UI parity', () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-image-preset-parity-')); roots.push(root)
     const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease: vi.fn() })
     await service.saveSettings(settings('own-key'))
-    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ data: [{ b64_json: 'AA==' }] })))
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) => new Response(JSON.stringify({ data: [{ b64_json: fixturePng }] })))
     vi.stubGlobal('fetch', fetchMock)
     const data = { kind: 'generate' as const, title: '生成', subtitle: '', presetId: 'creature-views', presetPrompt: '三视图红色机器人', count: 1 }
     await service.generate(generationRequest({ prompt: imageWorkflowPrompt(data), quality: 'medium' }), 'manual')
@@ -594,8 +620,49 @@ describe('Image Studio workbench and UI parity', () => {
     await service.saveSettings(settings(''))
     await expect(service.describe()).resolves.toMatchObject({ credentialSource: 'hosted', settings: { model: 'image-model' }, presets: expect.any(Array) })
     expect(getHostedLease).not.toHaveBeenCalled()
-    await expect(service.describe(true)).resolves.toMatchObject({ settings: { model: 'image-model' }, capabilitiesError: 'lease unavailable' })
+    await expect(service.describe(true)).resolves.toMatchObject({ settings: { model: 'image-model' }, capabilitiesError: '请刷新账号连接后读取生图配置' })
     await service.saveSettings(settings('own-secret-key'))
     expect(JSON.stringify(await service.describe())).not.toContain('own-secret-key')
+  })
+})
+
+describe('image batch cancellation and delivery', () => {
+  it.each(['explicit', 'navigation', 'destroyed', 'render-process-gone'])('stops the next lease on %s for the originating renderer', async reason => {
+    const sender = Object.assign(new EventEmitter(), { isDestroyed: () => false })
+    const owner = sender as unknown as Electron.WebContents
+    const other = Object.assign(new EventEmitter(), { isDestroyed: () => false }) as unknown as Electron.WebContents
+    const id = crypto.randomUUID()
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'image-cancel-owner-')); roots.push(root)
+    const getHostedLease = vi.fn(async () => ({ baseUrl: 'https://upstream.test', apiKey: 'fixture', jobId: 'job', model: 'fixture', reservedCredits: 1 }))
+    const service = new ImageStudioService({ userDataDir: root, projectRoot: () => null, getHostedLease })
+    const generate = (input: ImageGenerationRequest, signal: AbortSignal) => service.generate(input, 'manual', signal)
+    const cancel = { cancelRequestId: id } as ImageGenerationRequest & { cancelRequestId: string }
+    const fetcher = vi.fn(async (_url: string, init: RequestInit) => {
+      await manualImageRequest(other, cancel, generate)
+      expect(init.signal?.aborted).toBe(false)
+      if (reason === 'explicit') await manualImageRequest(owner, cancel, generate)
+      else if (reason === 'navigation') sender.emit('did-start-navigation', { isMainFrame: true, isSameDocument: false })
+      else sender.emit(reason)
+      init.signal!.throwIfAborted()
+      return Response.json({})
+    })
+    vi.stubGlobal('fetch', fetcher)
+    await expect(manualImageRequest(owner, generationRequest({ manualRequestId: id, count: 3 }), generate)).rejects.toThrow()
+    expect(getHostedLease).toHaveBeenCalledOnce()
+    expect(fetcher).toHaveBeenCalledOnce()
+    expect(sender.eventNames()).toEqual([])
+  })
+
+  it('preserves delivered files and recovers only failed project writes', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'image-delivery-')); roots.push(root)
+    const asset = { dataUrl: 'data:image/png;base64,' + fixturePng, id: 'one', createdAt: '', model: 'fixture', style: 'free' as const, size: 'auto', quality: 'auto' as const, hosted: true, credits: 1 }
+    await fs.mkdir(path.join(root, 'out'))
+    await fs.writeFile(path.join(root, 'out/job-2.png'), 'existing')
+    const result = await saveGeneratedImages({ assets: [asset, asset, asset], jobId: 'job', credits: 3, hosted: true }, root, 'out', root, false)
+    expect(result.files).toEqual(['out/job-1.png', 'out/job-3.png'])
+    expect(result.success).toBe(false)
+    expect(await fs.readFile(path.join(root, 'out/job-2.png'), 'utf8')).toBe('existing')
+    expect(result.assets[1].dataUrl).toBe(asset.dataUrl)
+    expect(await fs.readFile(result.assets[1].recoveryPath!)).toEqual(Buffer.from(fixturePng, 'base64'))
   })
 })

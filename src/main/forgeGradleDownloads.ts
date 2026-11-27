@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { promises as fs } from 'node:fs'
 import path from 'node:path'
+import { isForgeGradle6Project } from './forgeGradlePolicy'
 import { verifiedDownload } from './downloadService'
 import type { ProjectInfo } from '../shared/types'
 import { diagnosticJournal } from './diagnosticLog'
@@ -16,10 +17,7 @@ function isMetadataUrl(value: string): boolean {
 
 /** Version-gated FG6 source cache layout; preserve upstream metadata and SHA-1 identities. */
 export async function prepareForgeGradleDownloads(project: ProjectInfo, gradleHome: string, signal?: AbortSignal): Promise<void> {
-  if (project.loader !== 'forge') return
-  const build = await fs.readFile(path.join(project.path, 'build.gradle'), 'utf8').catch(() => '')
-  const kotlin = await fs.readFile(path.join(project.path, 'build.gradle.kts'), 'utf8').catch(() => '')
-  if (!/net\.minecraftforge\.gradle[\s\S]{0,100}(?:version\s*\(?\s*['"]6\.|:6\.)/.test(build + kotlin)) return
+  if (!await isForgeGradle6Project(project)) return
   diagnosticJournal.record({ subsystem: 'minecraft-download', operation: 'forge-gradle-preparation', phase: 'start', message: 'Preparing ForgeGradle 6 MinecraftRepo files through verified downloads', data: { minecraft: project.minecraftVersion, adapter: 'FG6 MinecraftRepo and MCP binary cache', remainingDirectRequests: ['MCPRuntime manifest/version JSON', 'MCP binaries if the version/layout is unsupported or preparation fails', 'custom plugin network requests'] } })
   if (!/^[\w.+-]{1,80}$/.test(project.minecraftVersion)) throw new Error('Minecraft version is invalid')
   const base = path.join(gradleHome, 'caches', 'forge_gradle', 'minecraft_repo', 'versions')

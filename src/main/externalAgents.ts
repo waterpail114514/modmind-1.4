@@ -1,3 +1,4 @@
+import itemEditorToolSchemas from '../shared/itemEditorToolSchemas.json'
 import { GAME_TEST_SCHEMAS, GAME_TEST_DESCRIPTIONS } from '../shared/gameControl'
 import { AgentActivityTracker } from './agentActivity'
 import type { AiActivity } from '../shared/aiActivity'
@@ -11,8 +12,9 @@ import { PROJECT_REPLY_IMAGES_PROMPT } from '../shared/projectImages'
 import type { ImageProcessingOptions } from '../shared/imageStudio'
 import { imageGenerationInputSchema, perfectPixelInputSchema } from '../shared/imageStudioRequest'
 import { INSPIRATION_FEATURES, inspirationFeaturePrompt, requiredInspirationFeature, type InspirationFeatures } from '../shared/inspirationFeatures'
-import { spawnManaged, stopProcessTree } from './processTree'
+import { spawnManaged, stopProcessTree, terminateProcessTree } from './processTree'
 import { desktopProcessEnvironment } from './desktopEnvironment'
+import { addAbortListener } from 'node:events'
 import { existsSync, promises as fs } from 'node:fs'
 import http from 'node:http'
 import os from 'node:os'
@@ -35,7 +37,7 @@ import { codexApprovalPolicy, normalizeAgentApprovalMode, type AgentApprovalMode
 import { AutomaticApprovalUnavailableError, isAutomaticApprovalFailure, agentApprovalPrompt, codexApprovalRequest, codexApprovalResponse } from './agentApproval'
 import { disabledWorkbenchFeature, hiddenWorkbenchToolPrefixes, normalizeWorkbenchFeatures, workbenchFeaturePrompt, workbenchFeatureUnavailable, type WorkbenchFeatures } from '../shared/workbenchFeatures'
 import { findCodexRollout, isMissingCodexHistory } from './codexSessionRecovery'
-import { workbenchSkillNames, workbenchSkillPrompt } from './workbenchSkillPolicy'
+import { WORKBENCH_REQUIRED_SKILL_RULES, workbenchSkillNames, workbenchSkillPrompt } from './workbenchSkillPolicy'
 import { syncWorkbenchSkills } from './workbenchSkills'
 import { MODPACK_AGENT_WORKFLOW_GUIDANCE } from './modpackAgentPolicy'
 import { diagnosticJournal } from './diagnosticLog'
@@ -43,6 +45,7 @@ import { diagnosticContext, diagnosticValue } from './diagnosticContext'
 import { describeAiFailureForUser } from '../shared/aiFailure'
 import { aiNoticeDetails, describeAiNotice } from '../shared/aiNotice'
 import { AgentCompactionGuard, ExternalAgentContextStallError } from './agentCompactionGuard'
+import { ExternalAgentContextWindowError, isContextWindowFailure, parseAdvertisedContextLimit } from './agentContextWindow'
 import { AgentOutputLimitRecovery, ExternalAgentOutputLimitError, isOutputLimitFailure, looksLikeCappedReply, outputLimitContinuationPrompt } from './agentOutputLimit'
 import { AgentToolsDisconnectedError, AgentToolsNotReadyError, MCP_PROBE_MARKER, MCP_PROBE_TOOL, agentProbeResultReady, agentReportsMissingTools, agentToolInventorySummary, waitForAgentTools } from './agentToolReadiness'
 import { listProjectDirectory, readProjectTextFile } from './projectTextRead'
@@ -116,6 +119,8 @@ export interface ExternalAgentBridgeHandlers {
   modpackModules?: (input: Record<string, unknown>) => Promise<unknown>
   modpackDelegateModule?: (input: Record<string, unknown>) => Promise<unknown>
   modpackModuleTask?: (input: Record<string, unknown>) => Promise<unknown>
+  itemsQuery?: (input: Record<string, unknown>) => Promise<unknown>
+  itemsManage?: (input: Record<string, unknown>) => Promise<unknown>
   resourcePackOperation?: (input: Record<string, unknown>) => Promise<unknown>
   soundRead?: (input: Record<string, unknown>) => Promise<unknown>
   soundCreate?: (input: Record<string, unknown>) => Promise<unknown>
@@ -263,7 +268,7 @@ export interface ExternalAgentRunOptions {
   /** Called after the target CLI process has been spawned successfully. */
   onStarted?: () => void
   onSessionId?: (sessionId: string) => void
-  /** Persist a turn before it can be interrupted or finish without an answer. */
+  /** Queue turn metadata as soon as Codex reports the turn ID. */
   onNativeTurn?: (sessionId: string, turnId: string) => Promise<void>
   onContextRecovery?: (event: { method: string; phase: 'native-success' | 'native-failure' | 'rollout-success' | 'rollout-failure' | 'fallback-selected'; reason?: string }) => void
   /** Reports the latest CLI token usage so the UI can estimate context occupancy. */
@@ -272,7 +277,7 @@ export interface ExternalAgentRunOptions {
   onRetryState?: (state: ExternalAgentRetryState) => void | Promise<void>
   /** Stable provider/model identity used to prevent retry storms across runs. */
   retryScope?: string
-  /** Invalidates persisted native sessions after provider/model/CLI changes. */
+  /** Compatibility key for persisted-session lookup; explicit sessionId takes precedence. Models are selected per turn. */
   sessionFingerprint?: string
   /** Test-only override for exercising the app-server protocol adapter. */
   forceCodexAppServer?: boolean
@@ -308,7 +313,7 @@ export const EXTERNAL_AGENT_TRANSIENT_RETRY_MAX_DELAY_MS = 60_000
  * be mistaken for status codes: only an explicit status field or a clear
  * "<status> <reason>" pattern counts.
  */
-export type AgentFailureKind = 'rate-limit' | 'server' | 'connection' | 'auth' | 'payment' | 'permission' | 'not-found' | 'invalid-request' | 'unknown'
+export type AgentFailureKind = 'rate-limit' | 'server' | 'connection' | 'auth' | 'payment' | 'permission' | 'not-found' | 'invalid-request' | 'context-window' | 'unknown'
 
 export function classifyAgentStreamFailure(message: string, codexErrorInfo?: unknown): { status: number | null; transient: boolean; reason: string; kind: AgentFailureKind } {
   // Prefer the protocol over localized/provider-specific wording. Unknown
@@ -321,7 +326,20 @@ export function classifyAgentStreamFailure(message: string, codexErrorInfo?: unk
   if (/API_KEY_DISABLED/i.test(message)) {
     return { status: 401, transient: false, kind: 'auth', reason: describeAiFailureForUser(message) }
   }
-  if (type && ['contextWindowExceeded', 'sessionBudgetExceeded', 'usageLimitExceeded', 'cyberPolicy', 'misalignmentPolicyViolation', 'threadRollbackFailed', 'sandboxError', 'activeTurnNotSteerable'].includes(type)) {
+  // An oversized prompt is the one permanent failure the user can fix from
+  // settings, so name it and the capacity the provider mentioned instead of
+  // forwarding raw text. Checked before status parsing: providers report it as a
+  // plain 400, which would otherwise read like a request-format problem.
+  // A quota code also says "too many tokens", so it keeps its own path.
+  const quotaLimited = type === 'rateLimitExceeded' || type === 'usageLimitExceeded' || type === 'sessionBudgetExceeded'
+  if (type === 'contextWindowExceeded' || (!quotaLimited && isContextWindowFailure(message))) {
+    const observed = parseAdvertisedContextLimit(message, codexErrorInfo)
+    return { status: null, transient: false, kind: 'context-window',
+      reason: observed === undefined
+        ? '模型装不下当前上下文，请调小该模型的上下文窗口后重试'
+        : `模型装不下当前上下文：模型上限约 ${observed.toLocaleString('zh-CN')} tokens，请把上下文窗口调整到该值以下` }
+  }
+  if (type && ['sessionBudgetExceeded', 'usageLimitExceeded', 'cyberPolicy', 'misalignmentPolicyViolation', 'threadRollbackFailed', 'sandboxError', 'activeTurnNotSteerable'].includes(type)) {
     return { status: null, transient: false, kind: 'unknown', reason: message }
   }
   if (type === 'unauthorized' || type === 'badRequest') return classifyAgentStreamFailure(type === 'unauthorized' ? '401 Unauthorized' : '400 Bad Request')
@@ -395,6 +413,7 @@ async function runCodexAppServerAttempt(options: ExternalAgentRunOptions, execut
     ...(options.model ? ['-c', `model=${JSON.stringify(options.model)}`] : []),
     'app-server', '--listen', 'stdio://'
   ]
+  throwIfAborted(options.signal, 'Agent 启动已停止')
   const child = spawnManagedCli(executable, args, options.project.path, options.env)
   options.onOutput('start', '托管任务已启动')
   const approvalLifetime = new AbortController()
@@ -405,6 +424,7 @@ async function runCodexAppServerAttempt(options: ExternalAgentRunOptions, execut
   let threadId = persistedSessionId
   let turnId = ''
   let nativeTurnWrite = Promise.resolve()
+  const userStopSignal = AbortSignal.any([options.userSignal ?? options.signal])
   const recordedTurns = new Set<string>()
   const recordNativeTurn = (id: string): void => {
     turnId = id
@@ -412,7 +432,7 @@ async function runCodexAppServerAttempt(options: ExternalAgentRunOptions, execut
     const session = threadId
     recordedTurns.add(`${session}:${id}`)
     nativeTurnWrite = nativeTurnWrite.then(() => options.onNativeTurn?.(session, id))
-    // The original promise is awaited before success and on interruption.
+    // Persistence continues in the conversation queue after an explicit stop.
     void nativeTurnWrite.catch(() => undefined)
   }
   let sequence = 0
@@ -476,12 +496,27 @@ async function runCodexAppServerAttempt(options: ExternalAgentRunOptions, execut
     })
   })
   let shutdownTimer: ReturnType<typeof setTimeout> | undefined
+  let forceStopping = false
+  let terminationFailureLogged = false
   const forceStop = (): void => {
-    if (!closed) void stopProcessTree(child)
+    if (closed || forceStopping) return
+    forceStopping = true
+    void terminateProcessTree(child).catch(error => {
+      if (terminationFailureLogged) return
+      terminationFailureLogged = true
+      diagnosticJournal.record({ subsystem: 'ai', operation: 'codex-stop', phase: 'termination-failed', level: 'warning',
+        message: 'Codex process tree termination failed', data: { ...diagnosticContext, pid: child.pid }, error })
+    }).finally(() => {
+      forceStopping = false
+      scheduleShutdownFallback()
+    })
   }
   const scheduleShutdownFallback = (): void => {
-    if (shutdownTimer) return
-    shutdownTimer = setTimeout(forceStop, 2_000)
+    if (closed || shutdownTimer) return
+    shutdownTimer = setTimeout(() => {
+      shutdownTimer = undefined
+      forceStop()
+    }, 2_000)
     shutdownTimer.unref?.()
   }
   let inputError: Error | undefined
@@ -764,6 +799,7 @@ async function runCodexAppServerAttempt(options: ExternalAgentRunOptions, execut
     }
     if (method === 'turn/completed') {
       if (!['completed', 'interrupted', 'failed'].includes(String(eventTurn?.status))) return
+      if (eventTurn?.status === 'interrupted') recordToolState('turn-interrupted')
       approvalLifetime.abort()
       completion = eventTurn!
       const status = completion.status
@@ -833,31 +869,42 @@ async function runCodexAppServerAttempt(options: ExternalAgentRunOptions, execut
   child.stdout.once('end', () => { inputBuffer += stdoutDecoder.end() })
   child.stderr.on('data', (chunk) => { transcript += stderrDecoder.write(chunk) })
   child.stderr.once('end', () => { transcript += stderrDecoder.end() })
-  const stop = async (): Promise<void> => {
+  let stopRequest: Promise<void> | undefined
+  const stop = (): Promise<void> => stopRequest ??= (async () => {
     if (closed) return
     scheduleShutdownFallback()
+    recordToolState('stop-requested')
     if (threadId && turnId) {
       try {
         await request('turn/interrupt', { threadId, turnId }, 1_500)
-      } catch { /* Process fallback is already scheduled. */ }
+        recordToolState('interrupt-acknowledged')
+      } catch (error) {
+        if (!closed) recordToolState('interrupt-unconfirmed', { error: error instanceof Error ? error.message : String(error) }, 'warning')
+      }
     }
     try { child.stdin.end() } catch { /* already closed */ }
-  }
+  })()
   const onAbort = (): void => {
+    if (!options.userSignal || options.userSignal.aborted) {
+      interruption = stop()
+      return
+    }
+    // A provider switch waits for tool results, while an explicit stop can interrupt the wait.
+    const userSignal = options.userSignal
     interruption = (async () => {
-      await options.beforeInterrupt?.()
-      if (options.userSignal && !options.userSignal.aborted) {
-        const drained = await awaitWithAbort(waitForCondition(() => nativeOperations.size === 0 || closed, 120_000), options.userSignal)
-        if (!drained || (closed && nativeOperations.size)) throw new Error('旧执行中的工具结果尚未确认，已保留任务，未重复执行')
-      }
+      await awaitWithAbort(options.beforeInterrupt?.() ?? Promise.resolve(), userSignal)
+      const drained = await awaitWithAbort(waitForCondition(() => nativeOperations.size === 0 || closed || userSignal.aborted, 120_000), userSignal)
+      if (!drained || (closed && nativeOperations.size)) throw new Error('旧执行中的工具结果尚未确认，已保留任务，未重复执行')
       await stop()
     })().catch(error => {
-      if (options.userSignal && !options.userSignal.aborted) interruptionFailure = Object.assign(new Error(error instanceof Error ? error.message : String(error)), { name: 'ExternalAgentUnsafeInterruptionError' })
-      void stop()
+      if (!userSignal.aborted) interruptionFailure = Object.assign(new Error(error instanceof Error ? error.message : String(error)), { name: 'ExternalAgentUnsafeInterruptionError' })
+      return stop()
     })
   }
-  options.signal.addEventListener('abort', onAbort, { once: true })
+  const abortListener = options.signal.aborted ? undefined : addAbortListener(options.signal, onAbort)
+  if (!abortListener) onAbort()
   try {
+    throwIfAborted(options.signal, 'Agent 启动已停止')
     await request('initialize', { clientInfo: { name: 'modmind', title: 'ModMind', version: options.appVersion ?? 'development' }, capabilities: { experimentalApi: true } })
     notify('initialized', {})
     const common = {
@@ -955,7 +1002,7 @@ async function runCodexAppServerAttempt(options: ExternalAgentRunOptions, execut
     const started = startedTurn.result?.turn
     if (started && typeof started === 'object' && typeof (started as Record<string, unknown>).id === 'string') recordNativeTurn(String((started as Record<string, unknown>).id))
     recordToolState('turn-submitted')
-    await nativeTurnWrite
+    await awaitWithAbort(nativeTurnWrite, userStopSignal)
     options.onStarted?.()
     const exited = await processExit
     if (exited.error) throw exited.error
@@ -970,12 +1017,15 @@ async function runCodexAppServerAttempt(options: ExternalAgentRunOptions, execut
     for (const timer of reviewTimers.values()) clearTimeout(timer)
     reviewTimers.clear()
     await interruption
-    await nativeTurnWrite.catch(error => { terminalFailure = `无法保存原生轮次位置：${error instanceof Error ? error.message : String(error)}` })
-    options.signal.removeEventListener('abort', onAbort)
-    if (shutdownTimer) clearTimeout(shutdownTimer)
+    abortListener?.[Symbol.dispose]()
     for (const waiter of pending.values()) { clearTimeout(waiter.timer); waiter.reject(new Error('Codex app-server 已关闭')) }
     pending.clear()
     if (!closed) { forceStop(); await processExit }
+    if (shutdownTimer) clearTimeout(shutdownTimer)
+    // Confirm process shutdown even if earlier conversation writes are still queued.
+    await awaitWithAbort(nativeTurnWrite, userStopSignal).catch(error => {
+      if (!userStopSignal.aborted) terminalFailure = `无法保存原生轮次位置：${error instanceof Error ? error.message : String(error)}`
+    })
   }
   if (interruptionFailure) { recordAgentFailure(options, interruptionFailure, { threadId, turnId }); throw interruptionFailure }
   if (terminalFailure) recordAgentFailure(options, new Error(terminalFailure), { threadId, turnId, codexErrorInfo: terminalErrorInfo, transcriptTail: transcript.slice(-48_000), transcriptCharacters: transcript.length })
@@ -1022,6 +1072,8 @@ async function runCodexAppServerAttempt(options: ExternalAgentRunOptions, execut
     const classification = classifyAgentStreamFailure(terminalFailure, terminalErrorInfo)
     if (classification.transient) throw new ExternalAgentTransientFailureError(classification.reason, classification.status, undefined, { message: terminalFailure, codexErrorInfo: terminalErrorInfo })
     if (classification.kind === 'invalid-request') throw new ExternalAgentCompatibilityFailureError(classification.reason, classification.status, { message: terminalFailure, codexErrorInfo: terminalErrorInfo })
+    // The host adds recovery guidance using the configuration captured for this run.
+    if (classification.kind === 'context-window') throw new ExternalAgentContextWindowError(options.model, undefined, parseAdvertisedContextLimit(terminalFailure, terminalErrorInfo), terminalFailure)
     throw new Error(terminalFailure)
   }
   if (completion?.status === 'interrupted') {
@@ -1387,7 +1439,7 @@ const REVIEWED_ACTIONS = new Set([
   'modpack_export',
   'test_rendered',
   'modpack_delegate_module',
-  'resource_pack_operation', 'server_operation', 'sound_create',
+  'items_manage', 'resource_pack_operation', 'server_operation', 'sound_create',
   'rename_project', 'apply_edits', 'dependency_install', 'maven_dependency_install', 'addon_prepare', 'addon_import', 'addon_link_project', 'test_matrix', 'build_project', 'test_minecraft',
   'modpack_apply_plan', 'modpack_download_content', 'modpack_write_ftb_quest', 'modpack_write_patchouli_book', 'modpack_apply_keybinds',
   'modpack_build_server', 'modpack_verify_server_join', 'modpack_apply_optimization_profile', 'modpack_run_server_scenario',
@@ -1399,7 +1451,7 @@ const READ_ONLY_DENIED_ACTIONS = new Set([
   'modpack_export',
   'project_setup',
   'modpack_delegate_module',
-  'resource_pack_operation', 'server_operation', 'sound_create',
+  'items_manage', 'resource_pack_operation', 'server_operation', 'sound_create',
   'rename_project', 'set_intent', 'apply_edits', 'update_todo', 'dependency_install', 'maven_dependency_install', 'addon_prepare', 'addon_import', 'addon_link_project',
   'test_matrix', 'build_project', 'cancel_build', 'test_minecraft', 'modpack_apply_plan', 'modpack_download_content',
   'snapshot_delete', 'modpack_migration_apply', 'modpack_migration_undo',
@@ -1438,6 +1490,28 @@ const blockbenchActionsInputSchema = {
     vector3:{type:'array',minItems:3,maxItems:3,items:{type:'number'}},
     vector2:{type:'array',minItems:2,maxItems:2,items:{type:'number'}},
     face:{type:'string',enum:['north','east','south','west','up','down']},
+    textureColor: {
+      type: "string",
+      pattern: "^#[0-9a-fA-F]{6}([0-9a-fA-F]{2})?$",
+    },
+    paintRectangle: {
+      type: "object",
+      additionalProperties: false,
+      required: ["x","y","width","height","color"],
+      properties: {x:{type:"integer",minimum:0},y:{type:"integer",minimum:0},width:{type:"integer",minimum:1},height:{type:"integer",minimum:1},color:{$ref:"#/$defs/textureColor"}},
+    },
+    paintStroke: {
+      type: "object",
+      additionalProperties: false,
+      required: ["points","color"],
+      properties: {points:{type:"array",minItems:1,maxItems:2048,items:{type:"array",minItems:2,maxItems:2,items:{type:"number",minimum:0,maximum:1024}}},color:{$ref:"#/$defs/textureColor"},size:{type:"number",minimum:1,maximum:128}},
+    },
+    cubeFaceUpdate: {
+      type: "object",
+      additionalProperties: false,
+      minProperties: 1,
+      properties: {uv:{type:"array",minItems:4,maxItems:4,items:{type:"number",minimum:-1024,maximum:1024},description:"UV rectangle [u1,v1,u2,v2] in project UV units."},rotation:{type:"number",enum:[0,90,180,270]},textureUuid:{type:"string"},textureName:{type:"string"},enabled:{type:"boolean"}},
+    },
     meshFace:{type:'object',additionalProperties:false,required:['vertices'],properties:{id:{type:'string'},vertices:{type:'array',minItems:3,maxItems:64,items:{type:'string'}},uv:{type:'object',additionalProperties:{type:'array',minItems:2,maxItems:2,items:{type:'number'}}},textureUuid:{type:'string'},textureName:{type:'string'}}},
     action:{oneOf:[
       {"type":"object","additionalProperties":false,"required":["type","document"],"properties":{"type":{"const":"load-source-document"},"document":{"type":"object","additionalProperties":false,"required":["name","format","model","textures","animations"],"properties":{"name":{"type":"string"},"format":{"type":"string","enum":["java_block","bedrock"]},"model":{"type":"object"},"textures":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["id","name","dataUrl"],"properties":{"id":{"type":"string"},"name":{"type":"string"},"dataUrl":{"type":"string","pattern":"^data:image/png;base64,"}}}},"animations":{"type":"array","maxItems":64,"items":{"type":"object","additionalProperties":false,"required":["name","content"],"properties":{"name":{"type":"string"},"content":{"type":"string"}}}}}}}},
@@ -1452,8 +1526,36 @@ const blockbenchActionsInputSchema = {
       {type:'object',additionalProperties:false,required:['type','elementUuid','name'],properties:{type:{const:'duplicate-element'},elementUuid:{type:'string'},name:{type:'string'},offset:{$ref:'#/$defs/vector3'},parentGroupUuid:{type:'string'},parentGroupName:{type:'string'}}},
       {type:'object',additionalProperties:false,required:['type','elementUuid','name'],properties:{type:{const:'rename-element'},elementUuid:{type:'string'},name:{type:'string'}}},
       {type:'object',additionalProperties:false,required:['type','elementUuid'],properties:{type:{const:'reparent-element'},elementUuid:{type:'string'},parentGroupUuid:{type:'string'},parentGroupName:{type:'string'},root:{type:'boolean'}}},
-      {type:'object',additionalProperties:false,required:['type','faces'],properties:{type:{const:'update-cube-faces'},cubeUuid:{type:'string'},cubeName:{type:'string'},faces:{type:'object'}}},
-      {type:'object',additionalProperties:false,required:['type'],properties:{type:{const:'paint-texture'},textureUuid:{type:'string'},textureName:{type:'string'},rectangles:{type:'array',maxItems:512,items:{type:'object'}},strokes:{type:'array',maxItems:256,items:{type:'object'}},paletteMap:{type:'object'}}},
+      {
+        type: "object",
+        description: "Edit cube faces or UV placement. Provide cubeUuid or cubeName. Use uvOffset to move a box UV layout. Set boxUv:false to edit individual UV rectangles on a box UV cube when the format supports switching.",
+        additionalProperties: false,
+        required: ["type"],
+        allOf: [{anyOf:[{required:["cubeUuid"]},{required:["cubeName"]}]},{anyOf:[{required:["boxUv"]},{required:["uvOffset"]},{required:["faces"]}]}],
+        properties: {
+          type: {const:'update-cube-faces'},
+          cubeUuid: {type:"string"},
+          cubeName: {type:"string"},
+          boxUv: {type:"boolean",description:"Switch the cube to box UV (true) or per-face UV (false) when supported by the format. Omit to keep the current mode."},
+          uvOffset: {type:"array",minItems:2,maxItems:2,items:{type:"number",minimum:-1024,maximum:1024},description:"Box UV origin [u,v] in project UV units. The cube must be in Box UV mode after the action."},
+          faces: {type:"object",minProperties:1,additionalProperties:false,properties:{north:{$ref:"#/$defs/cubeFaceUpdate"},east:{$ref:"#/$defs/cubeFaceUpdate"},south:{$ref:"#/$defs/cubeFaceUpdate"},west:{$ref:"#/$defs/cubeFaceUpdate"},up:{$ref:"#/$defs/cubeFaceUpdate"},down:{$ref:"#/$defs/cubeFaceUpdate"}}},
+        },
+      },
+      {
+        type: "object",
+        description: "Paint an existing texture in pixel coordinates. Provide textureUuid or textureName and at least one rectangle, stroke, or palette replacement.",
+        additionalProperties: false,
+        required: ["type"],
+        allOf: [{anyOf:[{required:["textureUuid"]},{required:["textureName"]}]},{anyOf:[{required:["rectangles"],properties:{rectangles:{minItems:1}}},{required:["strokes"],properties:{strokes:{minItems:1}}},{required:["paletteMap"],properties:{paletteMap:{minProperties:1}}}]}],
+        properties: {
+          type: {const:'paint-texture'},
+          textureUuid: {type:"string"},
+          textureName: {type:"string"},
+          rectangles: {type:"array",maxItems:512,items:{$ref:"#/$defs/paintRectangle"}},
+          strokes: {type:"array",maxItems:256,items:{$ref:"#/$defs/paintStroke"},description:"Up to 8,192 points across all strokes."},
+          paletteMap: {type:"object",maxProperties:64,propertyNames:{$ref:"#/$defs/textureColor"},additionalProperties:{$ref:"#/$defs/textureColor"},description:"Map source hex colors to replacement hex colors."},
+        },
+      },
       {type:'object',additionalProperties:false,required:['type'],properties:{type:{const:'auto-unwrap-mesh'},meshUuid:{type:'string'},meshName:{type:'string'},textureWidth:{type:'integer',minimum:1,maximum:1024},textureHeight:{type:'integer',minimum:1,maximum:1024},padding:{type:'number',minimum:0,maximum:64}}},
       {type:'object',additionalProperties:false,required:['type','name'],properties:{type:{const:'add-armature'},name:{type:'string'},origin:{$ref:'#/$defs/vector3'}}},
       {type:'object',additionalProperties:false,required:['type','name'],properties:{type:{const:'add-bone'},name:{type:'string'},armatureUuid:{type:'string'},armatureName:{type:'string'},parentBoneUuid:{type:'string'},parentBoneName:{type:'string'},origin:{$ref:'#/$defs/vector3'},rotation:{$ref:'#/$defs/vector3'}}},
@@ -1569,6 +1671,8 @@ const tools = [
   {name:'modmind_modpack_module_task', description:'Get a module delegation task from this workbench run. Use the returned taskId; waitSeconds up to 20 waits briefly for completion. Repeat while running. Completed returns the child result including changes, tests, warnings and remaining work. Failed/cancelled does not imply rollback. Read every result before pack build or final answer.', inputSchema:{type:'object',additionalProperties:false,properties:{taskId:{type:'string'},waitSeconds:{type:'number',minimum:0,maximum:20}},required:['taskId']}, annotations:readOnlyLocal},
   {name:'modmind_modpack_modules', description:'Inspect registered self-authored source mods in the current modpack, including linked external projects. Start with list; use the returned namespace for info, files, read or search. All file paths are relative to that module, not the pack. Third-party JARs are not editable source modules.', inputSchema:{type:'object',properties:{operation:{type:'string',enum:['list','info','files','read','search']},namespace:{type:'string'},path:{type:'string'},query:{type:'string'},startLine:{type:'integer',minimum:1},lineCount:{type:'integer',minimum:1,maximum:500},limit:{type:'integer',minimum:1,maximum:100}},required:['operation']}, annotations:readOnlyLocal},
   {name:'modmind_modpack_delegate_module', description:'Delegate a concrete source-code task to the registered self-authored mod workbench. Runs an independent agent conversation in that module project with its own development skills, dependency/build/test tools and snapshots. Inherits the parent backend; cancellation stops the child. Supports embedded and linked modules. Returns taskId immediately. Poll modmind_modpack_module_task to obtain the child result; then use modmind_build_project for pack integration and relevant runtime tests. Does not switch the active UI project.', inputSchema:{type:'object',additionalProperties:false,properties:{namespace:{type:'string',minLength:1},request:{type:'string',minLength:1,maxLength:32000}},required:['namespace','request']}, annotations:managedAction},
+  {name:'modmind_items_query', description:'List current managed and source-defined project items, revision and supported block creation. Read one ID after saving.', inputSchema:${JSON.stringify(itemEditorToolSchemas.query)},annotations:readOnlyLocal},
+  {name:'modmind_items_manage', description:"Create or update a managed item or block with save and definition {revision,item}. For an existing source item, use edit-source with id, revision, source {path,baseline} and changes {name,englishName,stackSize}. Only supply changed fields. Remove takes a managed id and revision. Query the saved ID to verify.", inputSchema:${JSON.stringify(itemEditorToolSchemas.manage)},annotations:managedAction},
   {name:'modmind_resource_pack', description:'Manage Java resource packs in the current project: list, create, validate, export, deploy. Source editing uses normal project file tools. All exports are validated.', inputSchema:{type:'object',properties:{operation:{type:'string',enum:['list','create','validate','export','deploy']},id:{type:'string'},name:{type:'string'},description:{type:'string'},packFormat:{type:'integer'}},required:['operation']}, annotations:managedAction},
   {name:'modmind_sound_library', description:'Read the current Java mod project sound library, one event, the editable studio draft, or preview one locally available audio item. List is paged; preview never downloads Minecraft assets and is limited to 4 MiB.', inputSchema:{type:'object',additionalProperties:false,required:['operation'],properties:{operation:{type:'string',enum:['list','event','draft','preview']},view:{type:'string',enum:['events','tracks']},query:{type:'string',maxLength:160},source:{type:'string',enum:['all','project','vanilla','pack','mod','library']},kind:{type:'string',enum:['all','effect','music','unknown']},offset:{type:'integer',minimum:0},limit:{type:'integer',minimum:1,maximum:100},key:{type:'string'},id:{type:'string'}}}, annotations:readOnlyLocal},
   {name:'modmind_sound_create', description:'Edit a project sound event, save an editable sound studio draft, render and export a studio draft as OGG, process an existing audio item, or undo the latest sound change. Uses the same project service as the UI. Read the current draft/event revision first; exports write project audio and sounds.json.', inputSchema:{type:'object',additionalProperties:false,required:['operation'],properties:{operation:{type:'string',enum:['save-event','save-draft','export','process','undo']},event:{type:'object'},draft:{type:'object'},expectedRevision:{type:'string'},process:{type:'object'}}}, annotations:managedAction},
@@ -1604,7 +1708,7 @@ const tools = [
   {name:'modmind_cancel_build', description:'Cancel the current project managed build, including build preparation started by a test. Wait for cancelled; if cancelling, query modmind_build_status before retrying. Does not stop an independently running game.', inputSchema:{type:'object',additionalProperties:false,properties:{}}, annotations:managedAction},
   {name:'modmind_build_project', description:'Start a ModMind-managed build, query its state, or cancel it. Returns within 20 seconds. If status is running/cancelling, poll operation=state with taskId and waitSeconds<=20 until terminal. Only completed with success=true verifies a build. Cancellation stops the owned process tree; never run Gradle or kill Java through the shell.', inputSchema:{type:'object',additionalProperties:false,properties:{operation:{type:'string',enum:['start','state','cancel']},taskId:{type:'string',minLength:1},waitSeconds:{type:'number',minimum:0,maximum:20}}}, annotations:managedAction},
   {name:'modmind_test_minecraft', description:'Start returns taskId immediately. Poll this tool with operation=state, taskId and waitSeconds<=20 until completed; cancel stops preparation and execution. Repeated start reuses an in-flight task. Build and launch the isolated ModMind Minecraft test instance, then return startup/crash evidence.', inputSchema:{type:'object',properties:{operation:{type:'string',enum:['start','state','cancel']},taskId:{type:'string'},waitSeconds:{type:'number',minimum:0,maximum:20}}}, annotations:managedAction},
-  {name:'modmind_modpack_plan', description:'Resolve a modpack concept into compatible Modrinth/CurseForge candidates, recursively resolve required dependencies, and return conflicts plus an install review without downloading files.', inputSchema:{type:'object',properties:{required:{type:'array',items:{type:'string'}},optional:{type:'array',items:{type:'string'}},excluded:{type:'array',items:{type:'string'}},providers:{type:'array',items:{type:'string',enum:['modrinth','curseforge']}},maxMods:{type:'number'}},required:['required']}, annotations:managedAction},
+  {name:'modmind_modpack_plan', description:'Resolve a modpack concept into compatible Modrinth/CurseForge candidates, recursively resolve required dependencies, and return conflicts plus an install review without downloading files.', inputSchema:{type:'object',properties:{required:{type:'array',items:{type:'string'}},optional:{type:'array',items:{type:'string'}},excluded:{type:'array',items:{type:'string'}},providers:{type:'array',items:{type:'string',enum:['modrinth','curseforge']}},maxMods:{type:'number'},scanInstalled:{type:'boolean',description:'Scan installed local modpack JARs and return missing required dependencies with a project-bound dependencyScanId. Pass required: [].'}},required:['required']}, annotations:managedAction},
   {name:'modmind_modpack_apply_plan', description:'Download and hash-lock every resolved mod in a validated modpack plan.', inputSchema:{type:'object',properties:{plan:{type:'object'}},required:['plan']}, annotations:managedAction},
   {name:'modmind_modpack_lock', description:'Inspect current-project mod lock records and installed file hashes, or repair duplicate filenames using only identities matching the existing JAR. Repair backs up the original lock and never changes JARs. Returns structured conflicts and the backup path; unmatched or missing files remain errors.', inputSchema:{type:'object',additionalProperties:false,properties:{operation:{type:'string',enum:['inspect','repair']}},required:['operation']}, annotations:managedAction},
   {name:'modmind_modpack_migration_targets', description:'List supported Minecraft and Loader targets for migrating the active modpack.', inputSchema:{type:'object',properties:{}}, annotations:readOnlyLocal},
@@ -1626,7 +1730,7 @@ const tools = [
   {name:'modmind_blockbench_project_state', description:'Read the complete live Blockbench project structure, including a content revision, cubes, groups, meshes, textures, animations, UV state, and selection. Read this before editing an existing model.', inputSchema:{type:'object',additionalProperties:false,properties:{}}, annotations:readOnlyLocal},
   {name:'modmind_blockbench_validate', description:'Validate the live Blockbench project for missing parents, group cycles, invalid cube bounds, texture problems, duplicate names, and missing animation targets.', inputSchema:{type:'object',additionalProperties:false,properties:{}}, annotations:readOnlyLocal},
   {name:'modmind_blockbench_capture_views', description:'Render 1-6 model-only PNG views through Blockbench offscreen camera presets. Returns MCP image content for visual review without moving the visible camera.', inputSchema:{type:'object',additionalProperties:false,properties:{views:{type:'array',minItems:1,maxItems:6,uniqueItems:true,items:{type:'string',enum:['initial','top','bottom','south','north','east','west','isometric_right','isometric_left','true_isometric_right','true_isometric_left']}},width:{type:'integer',minimum:128,maximum:1024},height:{type:'integer',minimum:128,maximum:1024}}}, annotations:readOnlyLocal},
-  {name:'modmind_blockbench_actions', description:'Execute a validated, serialized Blockbench action batch. Native import: load-source-document with a java_block or bedrock document (name, model JSON, embedded PNG textures, animation JSON); it must be the first action and opens a new document. Use project_state, capture_views, history/checkpoint/restore_history and save-project/export-model instead of internal page actions. Inspect first and pass expectedRevision when editing an existing project. The result returns revisions before and after the batch.', inputSchema:blockbenchActionsInputSchema, annotations:managedAction},
+  {name:'modmind_blockbench_actions', description:'Execute a validated Blockbench action batch. Inspect project_state first and pass expectedRevision for edits. Use paint-texture with a texture UUID or name and non-empty rectangles, strokes, or paletteMap. Use update-cube-faces with uvOffset for box UV, or boxUv:false and faces for per-face UV in formats that allow switching. auto-unwrap-mesh applies to meshes. Native import uses load-source-document as the first action with a java_block or bedrock document. Read back project_state to verify results.', inputSchema:blockbenchActionsInputSchema, annotations:managedAction},
   {name:'modmind_blockbench_history', description:'List the last 20 restorable Blockbench checkpoints created before accepted edit batches.', inputSchema:{type:'object',additionalProperties:false,properties:{}}, annotations:readOnlyLocal},
   {name:'modmind_blockbench_checkpoint', description:'Create a named checkpoint of the complete editable Blockbench project.', inputSchema:{type:'object',additionalProperties:false,properties:{label:{type:'string',maxLength:100}}}, annotations:safeStateChange},
   {name:'modmind_blockbench_restore_history', description:'Restore one Blockbench checkpoint transactionally and retain the current state as a new checkpoint.', inputSchema:{type:'object',additionalProperties:false,required:['id'],properties:{id:{type:'string'}}}, annotations:managedAction},
@@ -1648,7 +1752,7 @@ const tools = [
   {name:'modmind_probe_java_home', description:'Validate one Java home (or bin/java path) and report {valid, major}. Read-only; runs java -version under the hood.', inputSchema:{type:'object',additionalProperties:false,required:['home'],properties:{home:{type:'string',minLength:1}}}, annotations:readOnlyLocal},
   {name:'modmind_get_app_settings', description:'Read ModMind application settings including javaPreferences and gradleDownloadSource, plus modelCapabilities for configured connections. Optional model queries an exact model ID on those connections. imageInput distinguishes provider declarations, accepted image requests, successful visual probes, explicit image rejection and unknown; cached evidence can expire. This is read-only and never sends a paid probe. Unknown does not mean unsupported.', inputSchema:{type:'object',additionalProperties:false,properties:{model:{type:'string',minLength:1,maxLength:256}}}, annotations:readOnlyLocal},
   {name:'modmind_model_image_capability', description:'Read image capability evidence for an exact model ID on this workspace connection. Set verify=true ONLY when the user requests a billed image capability check: it sends a random color-grid image using the current connection, and confirms recognition from the answer. Does not send project images or change settings. A wrong answer or network error does not prove lack of vision. Without verify this only reads cached evidence.', inputSchema:{type:'object',additionalProperties:false,properties:{model:{type:'string',minLength:1,maxLength:256},verify:{type:'boolean',default:false}},required:['model']}, annotations:{readOnlyHint:true,destructiveHint:false,idempotentHint:false,openWorldHint:true}},
-  {name:'modmind_set_app_setting', description:"Update one ModMind application setting. key javaPreferences takes value {game,build,tools} Java home paths (empty restores automatic; unusable versions fall back to managed runtimes). Boolean keys include allowLongerContext (may increase cost; false compacts automatically at 256K unless a manual threshold is set), darkMode, notificationsEnabled. Other keys: closeBehavior, gradleDownloadSource.", inputSchema:{type:'object',additionalProperties:false,required:['key'],properties:{key:{type:'string',enum:['javaPreferences','darkMode','notificationsEnabled','allowLongerContext','closeBehavior','gradleDownloadSource']},value:{}}}, annotations:managedAction},
+  {name:'modmind_set_app_setting', description:"Update one ModMind application setting. key javaPreferences takes value {game,build,tools} Java home paths (empty restores automatic; unusable versions fall back to managed runtimes). Boolean keys include allowLongerContext (may increase cost; false compacts automatically at 256K unless a manual threshold is set), darkMode, notificationsEnabled. Other keys: closeBehavior, gradleDownloadSource. codexConnection accepts {action:list|save|activate|delete|test,id?,profile?,baseUrl?}; manage saved custom API connections through the shared service. Keys must be entered in Settings, never supplied to this tool. test accesses the saved endpoint model catalog and does not prove inference support.", inputSchema:{type:'object',additionalProperties:false,required:['key'],properties:{key:{type:'string',enum:['javaPreferences','darkMode','notificationsEnabled','allowLongerContext','closeBehavior','gradleDownloadSource','codexConnection']},value:{}}}, annotations:managedAction},
   {name:'modmind_image_generate', description:'Generate or edit through the same Image Studio entry point, saved credentials and model as the UI. Read modmind_image_studio_info for presets and optionally models. Supports every generation parameter; model is a per-request override. Never requires separate agent credentials. Each output records a project path and, up to 8 MiB, a dataUrl for processing or Blockbench.', inputSchema:${JSON.stringify(imageGenerationInputSchema)}, annotations:managedAction}
 ];
 const imageTools = [
@@ -2294,7 +2398,7 @@ export class ModMindBridge {
       data: { runId: this.runId, bridgeId: this.diagnosticId } })
     const bridgePath = path.join(this.directory, 'bridge.json')
     await fs.writeFile(bridgePath, JSON.stringify({port: this.port, token: this.token, version: this.appVersion, sourceFingerprint: MODMIND_SOURCE_FINGERPRINT, hasPluginTools: Boolean(this.pluginTarget),
-      hiddenToolNames: unavailableMcpTools(this.handlers, Boolean(this.pluginTarget)),
+      hiddenToolNames: [...unavailableMcpTools(this.handlers, Boolean(this.pluginTarget)), ...(this.readOnly ? ['modmind_items_manage'] : [])],
       hiddenToolPrefixes: [...hiddenWorkbenchToolPrefixes(this.features),
       ...(this.readOnly && !this.inspirationFeatures?.imageGeneration ? ['modmind_image_generate', 'modmind_image_perfect_pixel', 'modmind_image_remove_background'] : []),
       ...(this.inspirationFeatures ? ['modmind_project_knowledge_save'] : ['modmind_inspiration_submit']),
@@ -2360,7 +2464,8 @@ export class ModMindBridge {
   }
 
   private contextText(): string {
-    return `${externalAgentContextText(this.project)}\n\n${workbenchFeaturePrompt(this.features)}`
+    const items = this.handlers.itemsManage && !this.readOnly ? '\nFor supported project items and plain blocks, first modmind_items_query list, then modmind_items_manage save using its revision, and query the exact id to verify visual editing. Preserve custom code when a type is source-backed.' : ''
+    return `${externalAgentContextText(this.project)}\n\n${workbenchFeaturePrompt(this.features)}${items}`
   }
 
 
@@ -2513,6 +2618,12 @@ export class ModMindBridge {
           if (!this.handlers.soundRead) throw new Error('声音工作台不可用')
           value = await this.handlers.soundRead(input); break
         }
+        case 'items_query':
+          if (!this.handlers.itemsQuery) throw new Error('物品工具不可用')
+          value = await this.handlers.itemsQuery(input); break
+        case 'items_manage':
+          if (!this.handlers.itemsManage) throw new Error('物品制作工具不可用')
+          value = await this.handlers.itemsManage(input); break
         case 'sound_create': {
           if (!this.handlers.soundCreate) throw new Error('声音创作工具不可用')
           value = await this.handlers.soundCreate(input); break
@@ -3172,6 +3283,8 @@ export async function runExternalAgent(options: ExternalAgentRunOptions): Promis
   for (;;) {
     throwIfAborted(options.signal, 'Agent 任务已停止')
     const revision = await options.liveConfiguration.acquire(options.signal)
+    if (revision.signal.aborted) continue
+    const leaveAttempt = options.liveConfiguration.enter(revision)
     const signal = AbortSignal.any([options.signal, revision.signal])
     attemptSignal = signal
     let attemptedModel: string | undefined
@@ -3224,6 +3337,8 @@ export async function runExternalAgent(options: ExternalAgentRunOptions): Promis
       switched = true
       options.onProgress('正在切换线路', '已保留任务进度，正在使用新配置自动继续', 'running')
       options.onOutput('retry', '线路配置已变更，正在自动继续同一任务')
+    } finally {
+      leaveAttempt()
     }
   }
 }
@@ -3520,7 +3635,8 @@ async function runExternalAgentAttempt(options: ExternalAgentRunOptions): Promis
     ? `${externalAgentRetryPrompt()}${readOnlyInstruction}`
     : `${systemInstructions}${skillInstructions}${effectivePrompt}${continuationInstruction}\n\nThis is a trusted local-agent session. Project context and workflows are available at ${contextPath.replaceAll('\\', '/')}. Write user-facing responses in Simplified Chinese unless the user requests another language.${readOnlyInstruction}`
   const identityPrompt = [options.kind === 'codex' ? MCP_PROBE_INSTRUCTIONS : '', agentIdentityPrompt(options), PROJECT_REPLY_IMAGES_PROMPT, PROJECT_REPLY_MODELS_PROMPT, options.inspirationFeatures ? inspirationFeaturePrompt(options.inspirationFeatures) : '', workbenchFeaturePrompt(options.workbenchFeatures), options.readOnly ? '' : agentApprovalPrompt(options.approvalMode)].filter(Boolean).join('\n\n')
-  const prompt = `${AGENT_PROTECTION_INSTRUCTIONS}\n\n${identityPrompt}\n\n${taskPrompt}`
+  const retrySkillRules = options.retryOnly ? WORKBENCH_REQUIRED_SKILL_RULES : ''
+  const prompt = `${AGENT_PROTECTION_INSTRUCTIONS}\n\n${identityPrompt}\n\n${retrySkillRules}\n\n${taskPrompt}`
   if (options.kind === 'codex' && useCodexAppServer(executable, options.forceCodexAppServer === true)) {
     try {
       const result = await runCodexAppServerAttempt({ ...options, prompt }, executable, persistedSessionId, mcpConfigPath, bridge)
@@ -3762,6 +3878,7 @@ async function runExternalAgentAttempt(options: ExternalAgentRunOptions): Promis
     const classification = classifyAgentStreamFailure(terminalFailureMessage)
     if (classification.transient) throw new ExternalAgentTransientFailureError(classification.reason, classification.status, undefined, new Error(terminalFailureMessage))
     if (classification.kind === 'invalid-request') throw new ExternalAgentCompatibilityFailureError(classification.reason, classification.status, new Error(terminalFailureMessage))
+    if (classification.kind === 'context-window') throw new ExternalAgentContextWindowError(options.model, undefined, parseAdvertisedContextLimit(terminalFailureMessage), terminalFailureMessage)
     throw new Error(classification.status !== null || classification.kind !== 'unknown' ? classification.reason : terminalFailureMessage)
   }
   if (!completionAudit.complete) {
@@ -3772,6 +3889,7 @@ async function runExternalAgentAttempt(options: ExternalAgentRunOptions): Promis
       const classification = classifyAgentStreamFailure(streamFailureMessage)
       if (classification.transient) throw new ExternalAgentTransientFailureError(classification.reason, classification.status, undefined, new Error(streamFailureMessage))
       if (classification.kind === 'invalid-request') throw new ExternalAgentCompatibilityFailureError(classification.reason, classification.status, new Error(streamFailureMessage))
+      if (classification.kind === 'context-window') throw new ExternalAgentContextWindowError(options.model, undefined, parseAdvertisedContextLimit(streamFailureMessage), streamFailureMessage)
       throw new Error(`${historyLabel} 失败：${classification.reason}`)
     }
     // No structured failure event; keep only a short transcript tail purely as

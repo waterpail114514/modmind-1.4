@@ -3,6 +3,8 @@ import { createReadStream, promises as fs } from 'node:fs'
 import path from 'node:path'
 import type { JavaLoaderKind, ModpackImportFormat, ModpackLayout, ModpackModuleSide } from '../shared/types'
 import { verifiedDownload } from './downloadService'
+import { pruneDownloadCache } from './downloadCache'
+import { withToolInstallLock } from './managedToolInstall'
 import { assertContentTarget, installContentTransaction } from './contentInstallTransaction'
 import { installCurseForgePack, parseCurseForgeReferences, type CurseForgePackReference, type CurseForgePackInstallOptions } from './curseForgePackService'
 
@@ -79,6 +81,7 @@ export interface ExternalModpackMaterializationProgress {
 }
 
 export interface ExternalModpackMaterializationOptions {
+  downloadCacheDirectory?: string
   trackDownloadActivities?: boolean
   onProgress?: (progress: ExternalModpackMaterializationProgress) => void
   curseForge?: CurseForgePackInstallOptions
@@ -213,23 +216,27 @@ function parseModrinthFiles(value: unknown, expandMirrors = true): ExternalModpa
     if (!sha1 && !sha512) throw new Error(`Modrinth 文件 ${relative} 缺少 sha1 或 sha512 校验值`)
     if (sha1 && !/^[a-f0-9]{40}$/i.test(sha1)) throw new Error(`Modrinth 文件 ${relative} 的 sha1 无效`)
     if (sha512 && !/^[a-f0-9]{128}$/i.test(sha512)) throw new Error(`Modrinth 文件 ${relative} 的 sha512 无效`)
-    // 国内网络经常无法直连 Modrinth CDN。保留官方地址作为首选，追加可用的
-    // 代理镜像；镜像通过环境变量可替换，便于发行版按地区配置稳定节点。
-    const mirror = (process.env.MODMIND_MODRINTH_MIRROR ?? '').trim().replace(/\/+$/, '')
-    const fallbackMirrors = mirror ? [mirror] : ['https://ghproxy.net/https://cdn.modrinth.com']
-    const expandedDownloads = [...downloads]
-    for (const url of expandMirrors ? downloads : []) {
-      for (const base of fallbackMirrors) {
-        if (!base || url.startsWith(base)) continue
+    const customMirror = (process.env.MODMIND_MODRINTH_MIRROR ?? '').trim().replace(/\/+$/, '')
+    const sameFilename = (url: string): boolean => {
+      try { return decodeURIComponent(path.posix.basename(new URL(url).pathname)).toLowerCase() === path.posix.basename(relative).toLowerCase() }
+      catch { return false }
+    }
+    const preferred = expandMirrors ? [...downloads].sort((a, b) => Number(sameFilename(b)) - Number(sameFilename(a))) : downloads
+    const expandedDownloads = new Set<string>()
+    for (const url of preferred) {
+      if (expandMirrors && customMirror) {
         try {
           const parsed = new URL(url)
-          const mirrored = base.includes('ghproxy.net/https://') ? `${base}${parsed.pathname}${parsed.search}` : `${base}${parsed.pathname}${parsed.search}`
-          if (!expandedDownloads.includes(mirrored)) expandedDownloads.push(mirrored)
-        } catch { /* validated HTTPS URL above */ }
+          if (['https://cdn.modrinth.com', 'https://cdn-alt.modrinth.com'].includes(parsed.origin)) {
+            const candidate = new URL(customMirror + parsed.pathname)
+            if (candidate.protocol === 'https:' && !candidate.username && !candidate.password) expandedDownloads.add(candidate.href)
+          }
+        } catch { /* Keep the original when the custom mirror is invalid. */ }
       }
+      expandedDownloads.add(url)
     }
     const side = entry.env?.server === 'unsupported' ? 'client' : entry.env?.client === 'unsupported' ? 'server' : 'both'
-    files.push({ path: relative, downloads: expandedDownloads, side, hashes: Object.fromEntries(Object.entries(hashes).filter(([algorithm]) => algorithm === 'sha1' || algorithm === 'sha512')) })
+    files.push({ path: relative, downloads: [...expandedDownloads], side, hashes: Object.fromEntries(Object.entries(hashes).filter(([algorithm]) => algorithm === 'sha1' || algorithm === 'sha512')) })
   }
   return files
 }
@@ -404,46 +411,56 @@ async function copyDirectory(source: string, target: string, budget: { files: nu
 
 async function downloadRemoteFile(
   entry: ExternalModpackInspection['remoteFiles'][number],
-  target: string,
+  cache: string,
+  stagedPath: string,
   budget: { bytes: number },
   options: ExternalModpackMaterializationOptions,
   fileIndex: number,
   fileCount: number
-): Promise<void> {
-  const existingStat = await fs.stat(target).catch(() => null)
-  if (existingStat?.isFile() && existingStat.size > MAX_REMOTE_FILE_BYTES) throw new Error(`existing file exceeds the single-file limit: ${entry.path}`)
-  if (await matchesRemoteHash(target, entry)) return
+): Promise<boolean> {
   const expectedHash = entry.hashes.sha512 ? { algorithm: 'sha512' as const, value: entry.hashes.sha512 } : entry.hashes.sha1 ? { algorithm: 'sha1' as const, value: entry.hashes.sha1 } : undefined
+  if (!expectedHash) throw new Error(`下载文件缺少清单哈希：${entry.path}`)
   const remaining = MAX_REMOTE_TOTAL_BYTES - budget.bytes
   if (remaining <= 0) throw new Error('pack download total exceeds the safety limit')
-  const result = await verifiedDownload.download({
-    sources: entry.downloads.map((url, index) => ({ id: `pack-${index + 1}`, label: `pack source ${index + 1}`, url })),
-    destination: target,
-    expectedHash,
-    maxBytes: Math.min(MAX_REMOTE_FILE_BYTES, remaining),
-    retriesPerSource: 2,
-    stallTimeoutMs: 180_000, resume: true,
-    signal: options.signal,
-    trackActivity: options.trackDownloadActivities !== false,
-    onAttempt: ({ source, attempt, attemptsPerSource }) => options.onProgress?.({
-      path: entry.path,
-      fileIndex,
-      fileCount,
-      phase: 'downloading',
-      sourceLabel: source.label,
-      attempt,
-      attemptsPerSource
+  const hashes = Object.entries(entry.hashes).sort()
+  const key = createHash('sha256').update(JSON.stringify(hashes)).digest('hex')
+  const target = path.join(cache, key)
+  return await withToolInstallLock(`${target}.lease`, options.signal, async () => {
+    const result = await verifiedDownload.download({
+      sources: entry.downloads.map((url, index) => ({ id: `pack-${index + 1}`, label: `pack source ${index + 1}`, url })),
+      destination: target,
+      expectedHash,
+      maxBytes: Math.min(MAX_REMOTE_FILE_BYTES, remaining),
+      retriesPerSource: 2,
+      stallTimeoutMs: 180_000, resume: true,
+      signal: options.signal,
+      trackActivity: options.trackDownloadActivities !== false,
+      validate: hashes.length > 1 ? async file => {
+        if (!await matchesRemoteHash(file, entry, options.signal)) throw new Error(`下载文件未通过全部清单哈希校验：${entry.path}`)
+      } : undefined,
+      onAttempt: ({ source, attempt, attemptsPerSource }) => options.onProgress?.({
+        path: entry.path,
+        fileIndex,
+        fileCount,
+        phase: 'downloading',
+        sourceLabel: source.label,
+        attempt,
+        attemptsPerSource
+      })
     })
+    options.signal?.throwIfAborted()
+    await copyFile(target, stagedPath)
+    budget.bytes += result.bytes
+    return result.attempts !== 0
   })
-  if (!await matchesRemoteHash(target, entry)) throw new Error(`下载文件未通过全部清单哈希校验：${entry.path}`)
-  budget.bytes += result.bytes
 }
 
-async function matchesRemoteHash(filePath: string, entry: ExternalModpackInspection['remoteFiles'][number]): Promise<boolean> {
+async function matchesRemoteHash(filePath: string, entry: ExternalModpackInspection['remoteFiles'][number], signal?: AbortSignal): Promise<boolean> {
   const stat = await fs.stat(filePath).catch(() => null)
   if (!stat?.isFile() || stat.size > MAX_REMOTE_FILE_BYTES) return false
   const hashes = Object.fromEntries(Object.entries(entry.hashes).map(([algorithm, expected]) => [algorithm, { expected, hash: createHash(algorithm) }]))
   for await (const chunk of createReadStream(filePath)) {
+    signal?.throwIfAborted()
     for (const value of Object.values(hashes)) value.hash.update(chunk as Buffer)
   }
   const values = Object.values(hashes)
@@ -522,6 +539,12 @@ export async function materializeExternalModpack(
   const stagingParent = path.join(target, '.modmind', 'import')
   await assertContentTarget(target, stagingParent)
   await fs.mkdir(stagingParent, { recursive: true })
+  const cache = options.downloadCacheDirectory ? path.resolve(options.downloadCacheDirectory) : path.join(stagingParent, 'download-cache')
+  if (inspection.remoteFiles.length) {
+    if (!options.downloadCacheDirectory) await assertContentTarget(target, cache)
+    await fs.mkdir(cache, { recursive: true })
+    if (!(await fs.lstat(cache)).isDirectory()) throw new Error('整合包下载缓存不是普通目录')
+  }
   const remoteStaging = await fs.mkdtemp(path.join(stagingParent, 'remote-'))
   const downloadedPaths: Array<{ staged: string; target: string }> = []
   try {
@@ -532,20 +555,21 @@ export async function materializeExternalModpack(
       options.onProgress?.({ path: entry.path, fileIndex, fileCount, phase: 'checking' })
       const relative = inspection.layout === 'archive' ? `overrides/${entry.path}` : entry.path
       const finalPath = destinationFor(target, relative)
-      if (await matchesRemoteHash(finalPath, entry)) {
+      if (await matchesRemoteHash(finalPath, entry, options.signal)) {
         options.onProgress?.({ path: entry.path, fileIndex, fileCount, phase: 'completed' })
         continue
       }
       const stagedPath = destinationFor(remoteStaging, relative)
-      await downloadRemoteFile(entry, stagedPath, budget, options, fileIndex, fileCount)
+      const downloaded = await downloadRemoteFile(entry, cache, stagedPath, budget, options, fileIndex, fileCount)
       if (stagedPath !== finalPath) downloadedPaths.push({ staged: stagedPath, target: finalPath })
-      downloadedFiles += 1
+      if (downloaded) downloadedFiles += 1
       options.onProgress?.({ path: entry.path, fileIndex, fileCount, phase: 'completed' })
     }
     options.signal?.throwIfAborted()
     await installContentTransaction(target, downloadedPaths.map(entry => ({ source: entry.staged, destination: entry.target })), async () => { options.signal?.throwIfAborted() })
   } finally {
     if (remoteStaging) await fs.rm(remoteStaging, { recursive: true, force: true }).catch(() => undefined)
+    if (inspection.remoteFiles.length) await pruneDownloadCache(cache, /^[a-f0-9]{64}$/, MAX_REMOTE_TOTAL_BYTES, 7 * 24 * 60 * 60 * 1000).catch(() => undefined)
   }
   if (inspection.format === 'modrinth') {
     const provenance = path.join(target, '.modmind', 'import')

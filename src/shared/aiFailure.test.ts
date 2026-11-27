@@ -73,6 +73,15 @@ describe('describeAiFailureForUser', () => {
     expect(describeAiFailureForUser('permission denied while reading project')).toContain('没有操作权限')
   })
 
+  it('explains exhausted key quota before a generic 403 model-permission error', () => {
+    const raw = 'unexpected status 403 Forbidden: 这把 Key 的额度用完了，账户充值不会提高它。请到网站的 API 密钥页调高额度，或换一把 Key。'
+    const expected = '当前 API Key 的额度已用完，请到供应商的 API 密钥页调整额度或更换 Key。'
+    expect(describeAiFailureForUser(raw)).toBe(expected)
+    expect(describeAiFailureForUser(expected)).toBe(expected)
+    expect(describeAiFailureForUser('403 Forbidden: quota exhausted')).toContain('额度不足')
+    expect(describeAiFailureForUser('403 Forbidden: model permission denied')).toContain('模型的访问权限')
+  })
+
   it('explains workflow issues but preserves unclassified upstream errors', () => {
     expect(describeAiFailureForUser('Review Agent rejected completion. Missing stages: validate, build'))
       .toContain('完成检查未通过')

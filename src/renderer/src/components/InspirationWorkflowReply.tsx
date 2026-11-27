@@ -4,7 +4,7 @@ import { BookOpen, Copy, Pencil, RotateCcw, X } from 'lucide-react'
 import type { InspirationChatMessage } from '../../../shared/types'
 import type { InspirationFeatures } from '../../../shared/inspirationFeatures'
 import type { InspirationWorkflowRecord } from '../../../shared/inspirationKnowledge'
-import { inspirationPromptHandoff, parseInspirationWorkflow } from '../../../shared/inspirationWorkflow'
+import { inspirationPromptHandoff, parseInspirationWorkflow, type InspirationQuestion } from '../../../shared/inspirationWorkflow'
 import { ReplyMarkdown } from './ReplyImages'
 import './inspiration-workflow.css'
 import { splitInspirationFollowups } from '../inspirationFollowups'
@@ -30,7 +30,6 @@ export default function InspirationWorkflowReply({ message, features, projectPat
   const [record, setRecord] = useState<InspirationWorkflowRecord | null>(null)
   const [knowledgeOpen, setKnowledgeOpen] = useState(false)
   const [knowledgeBusy, setKnowledgeBusy] = useState(false)
-  const [answers, setAnswers] = useState<Record<string, string>>({})
   const identity = useMemo(() => ({ conversationId, turnId: message.turnId ?? '', generation: message.generation ?? generation }), [conversationId, message.turnId, message.generation, generation])
   const loadToken = useRef(0)
   useEffect(() => {
@@ -73,13 +72,10 @@ export default function InspirationWorkflowReply({ message, features, projectPat
       </div><button type="button" className="primary-button" title={reason || '将提示词填入工作台'} disabled={Boolean(reason) || busy || editing || !promptText.trim()} onClick={() => onHandoff(inspirationPromptHandoff(promptText, attachmentPaths))}>交给工作台</button></footer>
       {reason && message.status !== 'streaming' ? <p className="inspiration-workflow-error" role="status">{reason}</p> : null}
     </section> : null}
-    {complete && latest && !busy && preview.value?.questions.length ? <form className="inspiration-workflow-questions" onSubmit={event => {
-      event.preventDefault()
-      const lines = preview.value!.questions.filter(q => answers[q.id]?.trim()).map(q => `${q.text}\n我的选择：${answers[q.id]}`)
-      if (lines.length) onSend(lines.join('\n\n'))
-    }}>{preview.value.questions.map(q => <fieldset key={q.id}><legend>{q.text}</legend><div className="inspiration-question-options">{q.options.map(option => <button type="button" key={option.id} title={option.reason} aria-pressed={answers[q.id] === option.label} onClick={() => setAnswers(current => ({ ...current, [q.id]: option.label }))}>{option.label}</button>)}</div><input aria-label={q.text} placeholder="输入你的选择" value={answers[q.id] ?? ''} maxLength={2000} onChange={event => setAnswers(current => ({ ...current, [q.id]: event.target.value }))} /></fieldset>)}
-      <button className="secondary-button" type="submit" disabled={preview.value.questions.some(q => q.blocking && !answers[q.id]?.trim()) || !Object.values(answers).some(v => v.trim())}>继续整理</button>
-    </form> : null}
+    {complete && latest && !busy && preview.value?.questions.length ? <InspirationQuestions
+      key={`${conversationId}:${message.turnId ?? message.id}:${identity.generation}`}
+      questions={preview.value.questions} onSend={onSend}
+    /> : null}
     {complete && latest && !busy && preview.value?.suggestions.length ? <div className="inspiration-workflow-suggestions">{preview.value.suggestions.map(s => <div key={s.id}><span title={s.reason}>{s.text}</span><button type="button" className="secondary-button" onClick={() => onSend(`采用建议：${s.text}`)}>采用</button></div>)}</div> : null}
     {preview.candidates.length || record?.changes.length || record?.error ? <div className="inspiration-workflow-knowledge-action">
       <button type="button" onClick={() => setKnowledgeOpen(true)}><BookOpen size={15} />知识更新</button>
@@ -89,6 +85,45 @@ export default function InspirationWorkflowReply({ message, features, projectPat
     {knowledgeOpen ? <KnowledgePreview preview={preview.candidates} record={record} complete={Boolean(complete)} busy={knowledgeBusy} error={error}
       onClose={() => setKnowledgeOpen(false)} onSave={edits => void saveKnowledge(edits)} onUndo={() => void saveKnowledge([], true)} /> : null}
   </>
+}
+
+function InspirationQuestions({ questions, onSend }: {
+  questions: InspirationQuestion[]; onSend: (text: string) => void
+}): React.JSX.Element {
+  const [choices, setChoices] = useState(() => new Map<string, string | null>())
+  const [drafts, setDrafts] = useState(() => new Map<string, string>())
+  const rows = questions.map(question => {
+    const choice = choices.get(question.id)
+    const writing = !question.options.length || choice === null
+    const draft = drafts.get(question.id) ?? ''
+    const answer = writing ? draft.trim() : question.options.find(option => option.id === choice)?.label ?? ''
+    return { question, choice, writing, draft, answer }
+  })
+  const canSend = rows.some(row => row.answer) && rows.every(row => !row.question.blocking || row.answer)
+  return <form className="inspiration-workflow-questions" aria-label="需求追问" onSubmit={event => {
+    event.preventDefault()
+    if (!canSend) return
+    const lines = rows.filter(row => row.answer).map(({ question, writing, answer }) => {
+      const options = writing && question.options.length ? '\n备选：' + question.options.map((option, i) => `${i + 1}. ${option.label}`).join('；') : ''
+      return `${question.text}${options}\n我的选择：${answer}`
+    })
+    onSend(lines.join('\n\n'))
+  }}>
+    {rows.map(({ question, choice, writing, draft }) => <fieldset key={question.id}>
+      <legend>{question.text}</legend>
+      {question.options.length > 0 && <div className="inspiration-question-options">
+        {question.options.map(option => <button type="button" key={option.id} title={option.reason} aria-pressed={choice === option.id}
+          onClick={() => setChoices(current => new Map(current).set(question.id, option.id))}>{option.label}</button>)}
+        <button type="button" aria-pressed={writing} onClick={() => setChoices(current => new Map(current).set(question.id, null))}>自己填写</button>
+      </div>}
+      {writing && <input aria-label={question.text} placeholder={question.options.length ? '例如：我都要' : '输入你的选择'}
+        autoFocus={question.options.length > 0} value={draft} maxLength={2000} onChange={event => {
+          const value = event.currentTarget.value
+          setDrafts(current => new Map(current).set(question.id, value))
+        }} />}
+    </fieldset>)}
+    <button className="secondary-button" type="submit" disabled={!canSend}>继续整理</button>
+  </form>
 }
 
 function KnowledgePreview({ preview, record, complete, busy, error, onClose, onSave, onUndo }: {

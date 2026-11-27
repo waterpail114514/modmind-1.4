@@ -1,17 +1,23 @@
 import { promises as fs } from 'node:fs'
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { XMLParser } from 'fast-xml-parser'
 import type { LoaderKind, LoaderVersionOption } from '../shared/types'
+import { bedrockTargets, neteaseTargets } from '../shared/addonTargets'
 import { PROJECT_PLATFORMS } from '../shared/projectPlatform'
 import { isServerPluginPlatform } from '../shared/projectPlatform'
 import { ServerPluginCatalog } from './serverPluginCatalog'
 import { javaVersionForMinecraft, supportsProjectCreation } from './loaderCompatibility'
+import { BMCLAPI_BASE_URL } from './minecraftVersionManifest'
 import { fetchTextWithRetry } from './networkRequest'
+import { NEOFORGE_MAVEN_HOSTS, withNeoForgeProjectMirror } from './neoForgeMaven'
 
 export { javaVersionForMinecraft } from './loaderCompatibility'
 
 const CACHE_TTL_MS = 6 * 60 * 60 * 1000
-const CATALOG_REVISION = 1
+const RETRY_TTL_MS = 60_000
+const CATALOG_REVISION = 2
+const staleSourceNote = '上游目录暂不可用，保留上次成功的版本。'
 const xmlParser = new XMLParser({ ignoreAttributes: false })
 
 interface CatalogCache {
@@ -24,8 +30,9 @@ function supportedOptions(options: LoaderVersionOption[]): LoaderVersionOption[]
   const seen = new Set<string>()
   return options.filter((option) => {
     if (!option || !(PROJECT_PLATFORMS as readonly string[]).includes(option.loader)) return false
-    if (!supportsProjectCreation(option.loader, option.minecraftVersion)) return false
-    if (!option.loaderVersion || !Number.isInteger(option.javaVersion) || !Array.isArray(option.notes)) return false
+    if (typeof option.minecraftVersion !== 'string' || !supportsProjectCreation(option.loader, option.minecraftVersion)) return false
+    if (typeof option.loaderVersion !== 'string' || !option.loaderVersion || !Number.isInteger(option.javaVersion)
+      || !Array.isArray(option.notes) || !option.notes.every(note => typeof note === 'string')) return false
     const key = `${option.loader}:${option.minecraftVersion}`
     if (seen.has(key)) return false
     seen.add(key)
@@ -33,16 +40,15 @@ function supportedOptions(options: LoaderVersionOption[]): LoaderVersionOption[]
   })
 }
 
-function completeCatalog(options: LoaderVersionOption[]): boolean {
-  return PROJECT_PLATFORMS.filter(loader => !isServerPluginPlatform(loader)).every((loader) => options.some((option) => option.loader === loader))
-}
-
 const addonOptions: LoaderVersionOption[] = [
-  { loader: 'bedrock', minecraftVersion: '1.26.30', loaderVersion: 'script-api-2.9.0', apiVersion: '2.9.0', javaVersion: 0, channel: 'release', supportTier: 'stable', notes: ['国际基岩版现代稳定档；版本表示最低引擎版本'] },
-  { loader: 'bedrock', minecraftVersion: '1.21.100', loaderVersion: 'script-api-2.0.0', apiVersion: '2.0.0', javaVersion: 0, channel: 'release', supportTier: 'stable', notes: ['国际基岩版长期兼容档'] },
-  { loader: 'bedrock', minecraftVersion: '1.20.80', loaderVersion: 'script-api-1.13.0', apiVersion: '1.13.0', javaVersion: 0, channel: 'release', supportTier: 'experimental', notes: ['旧版兼容档；部分现代组件和 Script API 不可用'] },
-  { loader: 'netease-pc', minecraftVersion: '3.8', loaderVersion: 'netease-modsdk-3.8', apiVersion: '3.8', javaVersion: 0, channel: 'release', supportTier: 'experimental', notes: ['需要网易开发者工作台、开发者账号与对应引擎版本'] },
-  { loader: 'netease-mobile', minecraftVersion: '3.8', loaderVersion: 'netease-modsdk-3.8', apiVersion: '3.8', javaVersion: 0, channel: 'release', supportTier: 'experimental', notes: ['在 PC 上开发，通过网易工作台进行手机测试与提交审核'] }
+  ...bedrockTargets.map(({ engine, api }): LoaderVersionOption => ({
+    loader: 'bedrock', minecraftVersion: engine, loaderVersion: `script-api-${api}`, apiVersion: api, javaVersion: 0,
+    channel: 'release', supportTier: engine === '1.20.80' ? 'experimental' : 'stable', notes: ['版本表示最低引擎版本']
+  })),
+  ...neteaseTargets.flatMap(({ sdk }) => (['netease-pc', 'netease-mobile'] as const).map((loader): LoaderVersionOption => ({
+    loader, minecraftVersion: sdk, loaderVersion: `netease-modsdk-${sdk}`, apiVersion: sdk, javaVersion: 0,
+    channel: 'release', supportTier: 'experimental', notes: ['可生成并导出工程，导入和实机测试需使用对应版本的网易开发者工作台']
+  })))
 ]
 
 const fabricOfflineGames = [
@@ -78,6 +84,8 @@ const fallbackOptions: LoaderVersionOption[] = [
   { loader: 'forge', minecraftVersion: '26.3', loaderVersion: '26.3-66.0.13', javaVersion: 25, channel: 'release', supportTier: 'experimental', notes: ['官方 26.3 MDK 兼容档；需要额外游戏运行验证'] },
   { loader: 'neoforge', minecraftVersion: '26.3', loaderVersion: '26.3.0.94', javaVersion: 25, channel: 'release', supportTier: 'experimental', notes: ['官方 26.3 ModDevGradle 兼容档；需要额外游戏运行验证'] },
   { loader: 'quilt', minecraftVersion: '1.20.1', loaderVersion: '0.27.1', apiVersion: '7.7.0+0.92.2-1.20.1', qslVersion: '6.3.0+1.20.1', javaVersion: 17, channel: 'release', supportTier: 'experimental', notes: ['Quilt 与 Quilted Fabric API 支持处于兼容验证阶段'] },
+  { loader: 'quilt', minecraftVersion: '1.18.2', loaderVersion: '0.30.1', apiVersion: '1.0.0-beta.28+0.67.0-1.18.2', qslVersion: '1.1.0-beta.26+1.18.2', javaVersion: 17, channel: 'release', supportTier: 'experimental', notes: ['1.18.2 离线兼容目录'] },
+  { loader: 'forge', minecraftVersion: '1.18.2', loaderVersion: '1.18.2-40.3.12', javaVersion: 17, channel: 'release', supportTier: 'experimental', notes: ['1.18.2 离线兼容目录'] },
   { loader: 'forge', minecraftVersion: '1.6.4', loaderVersion: '1.6.4-9.11.1.1345', javaVersion: 8, channel: 'release', supportTier: 'experimental', notes: ['遗留 ForgeGradle 1.x 工具链'] },
   { loader: 'forge', minecraftVersion: '1.7.10', loaderVersion: '1.7.10-10.13.4.1614-1.7.10', javaVersion: 8, channel: 'release', supportTier: 'experimental', notes: ['遗留 ForgeGradle 1.x 工具链'] },
   { loader: 'forge', minecraftVersion: '1.8.9', loaderVersion: '1.8.9-11.15.1.2318-1.8.9', javaVersion: 8, channel: 'release', supportTier: 'stable', notes: ['重点兼容档：ForgeGradle 2.1、Gradle 2.7、stable_20 mappings'] },
@@ -121,15 +129,48 @@ async function fetchText(url: string, productVersion = 'development'): Promise<s
   return await fetchTextWithRetry(url, { headers: { 'User-Agent': `ModMind/${productVersion} (loader-catalog)` } })
 }
 
+async function fetchMirroredCatalogText(mirrorPath: string, official: string, productVersion: string, valid: (text: string) => boolean): Promise<string> {
+  try {
+    const text = await fetchTextWithRetry(BMCLAPI_BASE_URL + mirrorPath, {
+      headers: { 'User-Agent': `ModMind/${productVersion} (loader-catalog)` }, attempts: 1, timeoutMs: 8_000
+    })
+    if (valid(text)) return text
+  } catch { /* Fall back when the mirror is unreachable or its catalog cannot be parsed. */ }
+  return fetchText(official, productVersion)
+}
+
 async function fetchOptionalText(url: string, fallback: string, productVersion: string): Promise<string> {
   return await fetchText(url, productVersion).catch(() => fallback)
 }
 
 function metadataVersions(xml: string): string[] {
-  const parsed = xmlParser.parse(xml) as {
-    metadata?: { versioning?: { versions?: { version?: string | string[] } } }
+  try {
+    const parsed = xmlParser.parse(xml) as {
+      metadata?: { versioning?: { versions?: { version?: string | string[] } } }
+    }
+    return asArray(parsed.metadata?.versioning?.versions?.version).filter(version => typeof version === 'string' && /^[\w.+-]+$/.test(version))
+  } catch { return [] }
+}
+
+function versionRows(text: string): Array<{ version: string; stable?: boolean }> {
+  try {
+    const rows: unknown = JSON.parse(text)
+    return Array.isArray(rows) ? rows.filter(row => row && typeof row.version === 'string') : []
+  } catch { return [] }
+}
+
+async function fetchNeoForgeMetadata(artifact: 'neoforge' | 'forge', productVersion: string): Promise<string> {
+  const coordinate = `net/neoforged/${artifact}/maven-metadata.xml`
+  const urls = withNeoForgeProjectMirror(NEOFORGE_MAVEN_HOSTS.map(host => `${host}/${coordinate}`), coordinate)
+  for (const url of urls) {
+    try {
+      const xml = await fetchTextWithRetry(url, {
+        headers: { 'User-Agent': `ModMind/${productVersion} (loader-catalog)` }, attempts: 1, timeoutMs: 8_000
+      })
+      if (metadataVersions(xml).length) return xml
+    } catch { /* Try the next repository for the same Maven coordinate. */ }
   }
-  return asArray(parsed.metadata?.versioning?.versions?.version).map(String)
+  return '<metadata/>'
 }
 
 function newest(values: string[]): string | undefined {
@@ -145,26 +186,31 @@ function minecraftSort(left: LoaderVersionOption, right: LoaderVersionOption): n
   return compareVersions(right.minecraftVersion, left.minecraftVersion) || left.loader.localeCompare(right.loader)
 }
 
-export async function downloadLoaderCatalog(productVersion = 'development'): Promise<LoaderVersionOption[]> {
+export async function downloadLoaderCatalog(productVersion = 'development', previous: LoaderVersionOption[] = []): Promise<LoaderVersionOption[]> {
   const [manifestText, fabricGamesText, fabricLoadersText, fabricApiXml, quiltGamesText, quiltLoadersText, quiltedFabricApiXml, qslXml, forgeXml, neoForgeXml, neoTransitionXml] = await Promise.all([
-    fetchText('https://piston-meta.mojang.com/mc/game/version_manifest_v2.json', productVersion),
-    fetchOptionalText('https://meta.fabricmc.net/v2/versions/game', '[]', productVersion),
-    fetchOptionalText('https://meta.fabricmc.net/v2/versions/loader', '[]', productVersion),
+    fetchMirroredCatalogText('/mc/game/version_manifest_v2.json', 'https://piston-meta.mojang.com/mc/game/version_manifest_v2.json',
+      productVersion, text => JSON.parse(text).versions?.some((entry: { id?: string; type?: string }) => entry?.id && entry.type === 'release')),
+    fetchMirroredCatalogText('/fabric-meta/v2/versions/game', 'https://meta.fabricmc.net/v2/versions/game',
+      productVersion, text => versionRows(text).length > 0).catch(() => '[]'),
+    fetchMirroredCatalogText('/fabric-meta/v2/versions/loader', 'https://meta.fabricmc.net/v2/versions/loader',
+      productVersion, text => versionRows(text).length > 0).catch(() => '[]'),
     fetchOptionalText('https://maven.fabricmc.net/net/fabricmc/fabric-api/fabric-api/maven-metadata.xml', '<metadata/>', productVersion),
     fetchOptionalText('https://meta.quiltmc.org/v3/versions/game', '[]', productVersion),
     fetchOptionalText('https://meta.quiltmc.org/v3/versions/loader', '[]', productVersion),
     fetchOptionalText('https://maven.quiltmc.org/repository/release/org/quiltmc/quilted-fabric-api/quilted-fabric-api/maven-metadata.xml', '<metadata/>', productVersion),
     fetchOptionalText('https://maven.quiltmc.org/repository/release/org/quiltmc/qsl/maven-metadata.xml', '<metadata/>', productVersion),
-    fetchOptionalText('https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml', '<metadata/>', productVersion),
-    fetchOptionalText('https://maven.neoforged.net/releases/net/neoforged/neoforge/maven-metadata.xml', '<metadata/>', productVersion),
-    fetchOptionalText('https://maven.neoforged.net/releases/net/neoforged/forge/maven-metadata.xml', '<metadata/>', productVersion)
+    fetchMirroredCatalogText('/maven/net/minecraftforge/forge/maven-metadata.xml', 'https://maven.minecraftforge.net/net/minecraftforge/forge/maven-metadata.xml',
+      productVersion, text => metadataVersions(text).length > 0).catch(() => '<metadata/>'),
+    fetchNeoForgeMetadata('neoforge', productVersion),
+    fetchNeoForgeMetadata('forge', productVersion)
   ])
 
   const manifest = JSON.parse(manifestText) as { versions: Array<{ id: string; type: string }> }
   const releases = manifest.versions.filter((entry) => entry.type === 'release').map((entry) => entry.id)
   const releaseByLength = [...releases].sort((left, right) => right.length - left.length || compareVersions(right, left))
-  const fabricGames = JSON.parse(fabricGamesText) as Array<{ version: string; stable: boolean }>
-  const fabricLoaders = JSON.parse(fabricLoadersText) as Array<{ version: string; stable: boolean }>
+  const fallback = supportedOptions([...previous, ...bundledLoaderCatalog()])
+  const fabricGames = versionRows(fabricGamesText)
+  const fabricLoaders = versionRows(fabricLoadersText)
   const loaderVersion = fabricLoaders.find((entry) => entry.stable)?.version ?? fabricLoaders[0]?.version
 
   const fabricApiByGame = new Map<string, string>()
@@ -177,19 +223,20 @@ export async function downloadLoaderCatalog(productVersion = 'development'): Pro
   const options: LoaderVersionOption[] = []
   for (const game of loaderVersion ? fabricGames.filter((entry) => entry.stable && releases.includes(entry.version)) : []) {
     const family = game.version.startsWith('1.') ? game.version.split('.').slice(0, 2).join('.') : game.version
-    const apiVersion = fabricApiByGame.get(game.version) ?? fabricApiByGame.get(family)
+    const oldApi = !fabricApiByGame.size ? fallback.find(row => row.loader === 'fabric' && row.minecraftVersion === game.version)?.apiVersion : undefined
+    const apiVersion = fabricApiByGame.get(game.version) ?? fabricApiByGame.get(family) ?? oldApi
     options.push({
       loader: 'fabric', minecraftVersion: game.version, loaderVersion, apiVersion,
       javaVersion: javaVersionForMinecraft(game.version), channel: 'release',
       supportTier: apiVersion && compareVersions(game.version, '1.20.1') >= 0 ? 'stable' : 'experimental',
-      notes: apiVersion
+      notes: oldApi ? [staleSourceNote] : apiVersion
         ? (compareVersions(game.version, '1.20.1') < 0 ? ['旧版 Fabric 使用历史 Java 与资源格式，需要额外运行验证'] : [])
         : ['未找到对应的 Fabric API，模板将只包含 Fabric Loader']
     })
   }
 
-  const quiltGames = JSON.parse(quiltGamesText) as Array<{ version: string }>
-  const quiltLoaders = JSON.parse(quiltLoadersText) as Array<{ version: string }>
+  const quiltGames = versionRows(quiltGamesText)
+  const quiltLoaders = versionRows(quiltLoadersText)
   const quiltLoaderVersion = quiltLoaders
     .map((entry) => entry.version)
     .filter((version) => !/(?:alpha|beta|rc)/i.test(version))
@@ -209,13 +256,14 @@ export async function downloadLoaderCatalog(productVersion = 'development'): Pro
   }
   if (quiltLoaderVersion) {
     for (const game of quiltGames.map((entry) => entry.version).filter((version) => releases.includes(version))) {
-      const apiVersion = quiltedFabricApiByGame.get(game)
-      const qslVersion = qslByGame.get(game)
+      const cached = fallback.find(row => row.loader === 'quilt' && row.minecraftVersion === game)
+      const apiVersion = quiltedFabricApiByGame.get(game) ?? (!quiltedFabricApiByGame.size ? cached?.apiVersion : undefined)
+      const qslVersion = qslByGame.get(game) ?? (!qslByGame.size ? cached?.qslVersion : undefined)
       if (!apiVersion || !qslVersion) continue
       options.push({
         loader: 'quilt', minecraftVersion: game, loaderVersion: quiltLoaderVersion, apiVersion, qslVersion,
         javaVersion: javaVersionForMinecraft(game), channel: 'release', supportTier: 'experimental',
-        notes: ['Quilt 与 Quilted Fabric API 支持处于兼容验证阶段']
+        notes: ['Quilt 与 Quilted Fabric API 支持处于兼容验证阶段', ...(!quiltedFabricApiByGame.size || !qslByGame.size ? [staleSourceNote] : [])]
       })
     }
   }
@@ -267,13 +315,17 @@ export async function downloadLoaderCatalog(productVersion = 'development'): Pro
       notes: ['NeoForge 1.20.1 过渡构件使用 net.neoforged:forge']
     })
   }
-  const supported = supportedOptions([...options, ...addonOptions]).sort(minecraftSort)
-  if (!completeCatalog(supported)) throw new Error('上游 Loader 元数据未提供完整的受支持模板目录')
-  return supported
+  const supported = supportedOptions(options)
+  if (!supported.length) throw new Error('上游 Loader 元数据未提供受支持模板目录')
+  const onlineLoaders = new Set(supported.map(option => option.loader))
+  const stale = fallback.filter(option => option.javaVersion && !onlineLoaders.has(option.loader))
+    .map(option => ({ ...option, notes: [...new Set([...option.notes, staleSourceNote])] }))
+  return supportedOptions([...supported, ...stale, ...addonOptions, ...bundledLoaderCatalog()]).sort(minecraftSort)
 }
 
 export class LoaderCatalog {
-  private memory: LoaderVersionOption[] | null = null
+  private memory?: { options: LoaderVersionOption[]; expires: number }
+  private pending?: Promise<LoaderVersionOption[]>
   private readonly plugins: ServerPluginCatalog
 
   constructor(private readonly cachePath: string, private readonly productVersion = 'development') {
@@ -283,42 +335,46 @@ export class LoaderCatalog {
   listPlugins(refresh = false): Promise<LoaderVersionOption[]> { return this.plugins.list(refresh) }
 
   async list(refresh = false): Promise<LoaderVersionOption[]> {
-    if (!refresh && this.memory) return structuredClone(this.memory)
-    if (!refresh) {
-      try {
-        const cached = JSON.parse(await fs.readFile(this.cachePath, 'utf8')) as CatalogCache
-        const options = supportedOptions(cached.options)
-        if (cached.revision === CATALOG_REVISION && Date.now() - Date.parse(cached.updatedAt) < CACHE_TTL_MS && completeCatalog(options)) {
-          this.memory = options
-          return structuredClone(options)
-        }
-      } catch {
-        // A stale or missing cache is refreshed below.
-      }
+    if (!refresh && this.memory && this.memory.expires > Date.now()) return structuredClone(this.memory.options)
+    const pending = this.pending ??= this.load(refresh).finally(() => { this.pending = undefined })
+    return structuredClone(await pending)
+  }
+
+  private async load(refresh: boolean): Promise<LoaderVersionOption[]> {
+    const cached = await fs.readFile(this.cachePath, 'utf8')
+      .then(text => JSON.parse(text) as CatalogCache).catch(() => undefined)
+    const previous = this.memory?.options ?? (Array.isArray(cached?.options) ? supportedOptions(cached.options) : [])
+      .filter(option => option.loader !== 'bedrock')
+    const bundled = bundledLoaderCatalog()
+    const merged = supportedOptions([...previous, ...bundled]).sort(minecraftSort)
+    const cachedAt = Date.parse(cached?.updatedAt ?? '')
+    const now = Date.now()
+    const cachedTtl = previous.some(option => option.notes.includes(staleSourceNote)) ? RETRY_TTL_MS : CACHE_TTL_MS
+    if (!refresh && cached?.revision === CATALOG_REVISION && previous.length && cachedAt <= now && cachedAt + cachedTtl > now) {
+      this.memory = { options: merged, expires: cachedAt + cachedTtl }
+      return merged
     }
+
+    let options: LoaderVersionOption[]
     try {
-      const options = await downloadLoaderCatalog(this.productVersion)
-      this.memory = options
-      await fs.mkdir(path.dirname(this.cachePath), { recursive: true })
-      await fs.writeFile(this.cachePath, JSON.stringify({ revision: CATALOG_REVISION, updatedAt: new Date().toISOString(), options }, null, 2), 'utf8')
-      return structuredClone(options)
+      options = await downloadLoaderCatalog(this.productVersion, previous)
     } catch (error) {
-      try {
-        const cached = JSON.parse(await fs.readFile(this.cachePath, 'utf8')) as CatalogCache
-        const options = supportedOptions([...cached.options, ...bundledLoaderCatalog()]).sort(minecraftSort)
-        if (completeCatalog(options)) {
-          this.memory = options
-          return structuredClone(options)
-        }
-      } catch {
-        // The bundled fallback keeps project creation available offline.
-      }
-      this.memory = bundledLoaderCatalog().map((option) => ({
-        ...option,
-        notes: [...option.notes, `兼容目录刷新失败：${error instanceof Error ? error.message : String(error)}`]
-      }))
-      return structuredClone(this.memory)
+      const note = `兼容目录刷新失败：${error instanceof Error ? error.message : String(error)}`
+      options = merged.map(option => ({ ...option, notes: [...option.notes.filter(value => !value.startsWith('兼容目录刷新失败：')), note] }))
+      this.memory = { options, expires: Date.now() + RETRY_TTL_MS }
+      return options
     }
+
+    const stale = options.some(option => option.notes.includes(staleSourceNote))
+    this.memory = { options, expires: Date.now() + (stale ? RETRY_TTL_MS : CACHE_TTL_MS) }
+    const temporary = `${this.cachePath}.${randomUUID()}.tmp`
+    try {
+      await fs.mkdir(path.dirname(this.cachePath), { recursive: true })
+      await fs.writeFile(temporary, JSON.stringify({ revision: CATALOG_REVISION, updatedAt: new Date().toISOString(), options }, null, 2), 'utf8')
+      await fs.rename(temporary, this.cachePath)
+    } catch { /* Successful network discovery remains usable if persistence fails. */ }
+    finally { await fs.rm(temporary, { force: true }).catch(() => undefined) }
+    return options
   }
 
   async resolve(loader: LoaderKind, minecraftVersion: string): Promise<LoaderVersionOption> {

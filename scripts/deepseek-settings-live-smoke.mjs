@@ -68,7 +68,7 @@ try {
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: 'AI 与图像', exact: true }).click()
   const section = page.locator('#settings-ai')
-  await section.getByRole('button', { name: '本机 Codex', exact: true }).click()
+  await section.getByRole('button', { name: '自定义 API', exact: true }).click()
   await waitFor(() => document.querySelector('#settings-ai fieldset:not(:disabled)'))
   await section.getByRole('textbox', { name: 'Base URL', exact: true }).fill(report.baseUrl)
   await section.locator('input[data-secret]').fill(apiKey)
@@ -102,7 +102,7 @@ try {
   await page.reload()
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: 'AI 与图像', exact: true }).click()
-  await section.getByRole('button', { name: '本机 Codex', exact: true }).click()
+  await section.getByRole('button', { name: '自定义 API', exact: true }).click()
   await waitFor(expected => {
     const select = document.querySelector('#settings-ai .beginner-model-control select:not(:disabled)')
     return select && JSON.stringify([...select.options].map(option => option.value).filter(Boolean).sort()) === JSON.stringify(expected)

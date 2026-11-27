@@ -57,7 +57,8 @@ export function toolDeclarationSummary(value: unknown): { count: number; probeDe
   const names = value.flatMap(item => {
     if (!isRecord(item)) return []
     if (item.type === 'namespace' && Array.isArray(item.tools)) return item.tools.flatMap(child => isRecord(child) && typeof child.name === 'string' ? [child.name] : [])
-    return typeof item.name === 'string' ? [item.name] : []
+    const declaration = isRecord(item.function) ? item.function : item
+    return typeof declaration.name === 'string' ? [declaration.name] : []
   })
   return {
     count: names.length,
@@ -502,10 +503,36 @@ function sendJson(response: ServerResponse, status: number, value: unknown): voi
   response.end(body)
 }
 
+function cacheFingerprint(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value ?? null)).digest('hex')
+}
+
+/** Bounded fingerprints let diagnostics compare prefixes without recording user text or routing tokens. */
+function requestCacheSummary(payload: JsonRecord, headers: IncomingHttpHeaders): JsonRecord {
+  const input = Array.isArray(payload.input) ? payload.input : [payload.input]
+  return {
+    promptCacheKeyHash: typeof payload.prompt_cache_key === 'string' ? cacheFingerprint(payload.prompt_cache_key) : undefined,
+    sessionHash: typeof headers['session-id'] === 'string' ? cacheFingerprint(headers['session-id']) : undefined,
+    turnStatePresent: Boolean(headers['x-codex-turn-state']),
+    toolsHash: cacheFingerprint(payload.tools),
+    instructionsHash: cacheFingerprint(payload.instructions),
+    inputItems: input.length,
+    inputPrefixHashes: input.slice(0, 16).map(cacheFingerprint)
+  }
+}
+
+function responseCacheSummary(upstream: Response): JsonRecord {
+  return { turnStatePresent: upstream.headers.has('x-codex-turn-state'), reasoningIncluded: upstream.headers.has('x-reasoning-included'), upstreamRequestId: upstream.headers.get('x-request-id') }
+}
+
 function copyResponseHeaders(upstream: Response, response: ServerResponse): void {
-  for (const name of ['content-type', 'x-request-id', 'openai-model', 'x-ratelimit-limit-requests', 'x-ratelimit-remaining-requests', 'x-ratelimit-reset-requests']) {
+  // Codex learns per-turn routing affinity from this response and replays it on
+  // subsequent requests. Dropping it breaks that handshake even with a stable
+  // prompt_cache_key. Keep these protocol headers scoped to the response; never
+  // store a token on the shared adapter route or carry it into another turn.
+  for (const name of ['content-type', 'x-request-id', 'openai-model', 'x-codex-turn-state', 'x-reasoning-included', 'x-models-etag', 'x-ratelimit-limit-requests', 'x-ratelimit-remaining-requests', 'x-ratelimit-reset-requests']) {
     const value = upstream.headers.get(name)
-    if (value) response.setHeader(name, value)
+    if (value !== null) response.setHeader(name, value)
   }
 }
 
@@ -564,6 +591,20 @@ class ImageResponseCompletion {
     }
     if (this.buffer.length > 256 * 1024) { this.buffer = this.buffer.slice(-2); this.oversized = true }
   }
+}
+
+function isToolConfigurationError(status: number, body: string): boolean {
+  // Relays can wrap tool validation failures in server_error (HTTP 500).
+  // Retry only this explicit rejection; authentication, quota and unrelated
+  // server failures retain their original response.
+  if (![400, 422, 500, 502, 503].includes(status)) return false
+  let message = body
+  try {
+    const payload: unknown = JSON.parse(body)
+    if (!isRecord(payload) || !isRecord(payload.error) || typeof payload.error.message !== 'string') return false
+    message = payload.error.message
+  } catch { /* Some relays return the validation message as plain text. */ }
+  return /^\s*invalid tool configuration\b/i.test(message)
 }
 
 function shouldFallbackToChat(status: number, body: string): boolean {
@@ -700,7 +741,7 @@ export class ChatCompletionsAdapter {
       const requestId = randomUUID()
       const declarations = toolDeclarationSummary(outgoingPayload.tools)
       diagnosticJournal.record({ subsystem: 'ai', operation: 'model-tool-catalog', phase: 'request', message: 'Model request tool declarations',
-        data: { routeId: route.id, requestId, protocol: route.protocol, ...declarations } })
+        data: { routeId: route.id, requestId, protocol: route.protocol, ...declarations, cache: requestCacheSummary(outgoingPayload, request.headers) } })
       // Resumed threads can still emit the previous group's model (including
       // internal requests). Bind task requests to this execution's selection.
       // Dedicated approval requests retain their own model and fallback policy.
@@ -773,7 +814,7 @@ export class ChatCompletionsAdapter {
         }
         const upstream = await requestUpstreamResponses()
         diagnosticJournal.record({ subsystem: 'ai', operation: 'model-tool-catalog', phase: 'upstream', message: 'Responses fallback response',
-          data: { routeId: route.id, requestId, protocol: 'responses', status: upstream.status } })
+          data: { routeId: route.id, requestId, protocol: 'responses', status: upstream.status, cache: responseCacheSummary(upstream) } })
         if (upstream.ok) {
           route.protocol = 'responses'
           return void await relayResponses(upstream)
@@ -784,19 +825,23 @@ export class ChatCompletionsAdapter {
 
       const upstreamResponses = await requestUpstreamResponses()
       diagnosticJournal.record({ subsystem: 'ai', operation: 'model-tool-catalog', phase: 'upstream', message: 'Responses response',
-        data: { routeId: route.id, requestId, protocol: 'responses', status: upstreamResponses.status } })
+        data: { routeId: route.id, requestId, protocol: 'responses', status: upstreamResponses.status, cache: responseCacheSummary(upstreamResponses) } })
       if (upstreamResponses.ok) {
         route.protocol = 'responses'
         return void await relayResponses(upstreamResponses)
       }
       const errorBody = await upstreamResponses.text()
-      if (!shouldFallbackToChat(upstreamResponses.status, errorBody)) {
+      const retryToolConfiguration = declarations.count > 0 && isToolConfigurationError(upstreamResponses.status, errorBody)
+      if (!retryToolConfiguration && !shouldFallbackToChat(upstreamResponses.status, errorBody)) {
         response.statusCode = upstreamResponses.status
         copyResponseHeaders(upstreamResponses, response)
         response.end(errorBody)
         return
       }
 
+      if (retryToolConfiguration) diagnosticJournal.record({ subsystem: 'ai', operation: 'model-tool-catalog', phase: 'fallback',
+        message: 'Retrying rejected tool configuration through Chat Completions',
+        data: { routeId: route.id, requestId, reason: 'invalid-tool-configuration', status: upstreamResponses.status, count: declarations.count } })
       const upstream = await requestUpstreamChat()
       diagnosticJournal.record({ subsystem: 'ai', operation: 'model-tool-catalog', phase: 'upstream', message: 'Chat Completions fallback response',
         data: { routeId: route.id, requestId, protocol: 'chat-completions', status: upstream.status } })

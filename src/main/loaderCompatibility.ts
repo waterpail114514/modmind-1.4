@@ -1,4 +1,5 @@
 import type { JavaLoaderKind, LoaderKind, ProjectInfo } from '../shared/types'
+import { bedrockTargets, neteaseTargets } from '../shared/addonTargets'
 import { isJavaLoader, isServerPluginPlatform } from '../shared/projectPlatform'
 import { pluginJavaVersion, supportsPluginTarget } from '../shared/serverPluginCompatibility'
 
@@ -54,8 +55,8 @@ export function supportsProjectCreation(loader: LoaderKind, minecraftVersion: st
   if (loader === 'quilt') return ['1.18.2', '1.19.2', '1.19.4', '1.20.1', '1.20.2', '1.20.4', '1.20.6', '1.21'].includes(minecraftVersion)
   if (loader === 'forge') return between(minecraftVersion, '1.6.4', '26.3')
   if (loader === 'neoforge') return between(minecraftVersion, '1.20.2', '26.3')
-  if (loader === 'bedrock') return ['1.20.80', '1.21.100', '1.26.30'].includes(minecraftVersion)
-  return minecraftVersion === '3.8'
+  if (loader === 'bedrock') return bedrockTargets.some(target => target.engine === minecraftVersion)
+  return neteaseTargets.some(target => target.sdk === minecraftVersion)
 }
 
 export function assertProjectCreationSupported(loader: LoaderKind, minecraftVersion: string): void {

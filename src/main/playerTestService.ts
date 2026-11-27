@@ -58,6 +58,8 @@ export class PlayerTestService {
     this.session = undefined
   }
   execute(project: ProjectInfo, category: string, input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+    if (category === 'session' && input.operation === 'start' && input.serverSessionId !== undefined && (input.backend === 'legacy' || input.mode !== 'rendered')) return Promise.reject(new Error('连接本机 Mod 测试服请使用后台 rendered 模式'))
+    if (category === 'session' && input.operation === 'start' && input.mode === 'headless' && (project.kind ?? 'mod') === 'mod' && this.dependencies.background) return Promise.reject(new Error('Java Mod 双人交互请用 rendered，分别指定两个 username 和同一个本机测试服 serverSessionId'))
     if (category === 'session' && input.operation === 'start' && input.backend === 'legacy' && this.dependencies.background?.isBusy()) return Promise.reject(new Error('请先停止后台会话后更换后端'))
     if (this.dependencies.background && input.backend !== 'legacy') {
       const background = this.dependencies.background

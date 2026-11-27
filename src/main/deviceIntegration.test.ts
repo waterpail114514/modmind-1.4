@@ -1,8 +1,10 @@
+import { imageRoutingToken } from './deviceIntegration'
 import { describe, expect, it, vi } from 'vitest'
 import * as network from './networkRequest'
 import {
   normalizeSiteUrl,
   openAiV1BaseUrl,
+  orderModelsForAgent,
   parseDeviceDeepLink,
   parseModelPayload,
   checkAppVersion,
@@ -29,13 +31,13 @@ describe('device integration protocol', () => {
   it.each([false, true])('requests fresh image credentials using the account credential (envelope=%s)', async (envelope) => {
     let sequence = 0
     const fetcher = vi.fn(async () => {
-      const data = { baseUrl: 'https://images.example.com/v1/', apiKey: `image-key-${++sequence}` }
+      const data = { baseUrl: 'https://images.example.com/v1/', apiKey: `image-key-${++sequence}`, model: 'image-test' }
       return jsonResponse(envelope ? { success: true, data } : data)
     })
     const credentials = { siteUrl: 'https://site.example.com/', apiKey: 'account-key', username: 'someuser' }
     for (const index of [1, 2]) {
       await expect(requestDeviceImageLease(credentials, new AbortController().signal, fetcher))
-        .resolves.toEqual({ baseUrl: 'https://images.example.com/v1', apiKey: `image-key-${index}` })
+        .resolves.toEqual({ baseUrl: 'https://images.example.com/v1', apiKey: `image-key-${index}`, model: 'image-test' })
     }
     const calls = (fetcher.mock.calls as unknown as Array<[string, RequestInit]>)
     for (const [url, init] of calls) {
@@ -230,6 +232,60 @@ describe('device integration protocol', () => {
     })
   })
 
+  it('reads tool calling and endpoint kind from provider capability fields', () => {
+    expect(parseModelPayload({ data: [
+      { id: 'vendor/agent-model', supported_parameters: ['tools', 'temperature'] },
+      { id: 'vendor/plain-model', supported_parameters: ['temperature'] },
+      { id: 'vendor/legacy-model' },
+      { id: 'vendor/nested-capability', capabilities: { tools: true } }
+    ] })).toEqual([
+      { id: 'vendor/agent-model', toolCalling: true },
+      { id: 'vendor/legacy-model' },
+      { id: 'vendor/nested-capability', toolCalling: true },
+      { id: 'vendor/plain-model', toolCalling: false }
+    ])
+  })
+
+  it('marks embedding and speech endpoints an agent cannot drive', () => {
+    expect(parseModelPayload({ data: ['baai/bge-m3', 'text-embedding-3-small', 'vendor/chat', 'vendor/whisper-large-v3'] }))
+      .toEqual([
+        { id: 'baai/bge-m3', nonChat: true },
+        { id: 'text-embedding-3-small', nonChat: true },
+        { id: 'vendor/chat' },
+        { id: 'vendor/whisper-large-v3', nonChat: true }
+      ])
+  })
+
+  it('keeps unusable catalog entries listed but out of the default slot', () => {
+    const models = [
+      { id: 'baai/bge-m3', nonChat: true },
+      { id: 'vendor/agent', toolCalling: true },
+      { id: 'vendor/unknown' },
+      { id: 'vendor/no-tools', toolCalling: false }
+    ]
+    expect(orderModelsForAgent(models).map(model => model.id))
+      .toEqual(['vendor/agent', 'vendor/unknown', 'vendor/no-tools', 'baai/bge-m3'])
+    expect(models.map(model => model.id)).toEqual(['baai/bge-m3', 'vendor/agent', 'vendor/unknown', 'vendor/no-tools'])
+  })
+
+  it('reads advertised context and output limits from provider catalogs', () => {
+    expect(parseModelPayload({ data: [
+      { id: 'vendor/openrouter-style', context_length: 200000, top_provider: { max_completion_tokens: 32000 } },
+      { id: 'vendor/vllm-style', max_model_len: 32768 },
+      { id: 'vendor/window-style', context_window: 131072, max_output_tokens: 8192 },
+      { id: 'vendor/input-only', max_input_tokens: 65536 },
+      { id: 'vendor/silent' },
+      { id: 'vendor/nonsense', context_length: 0, context_window: 1.5 }
+    ] })).toEqual([
+      { id: 'vendor/input-only', declaredMaxInputTokens: 65536 },
+      { id: 'vendor/nonsense' },
+      { id: 'vendor/openrouter-style', declaredContextWindow: 200000, declaredMaxOutputTokens: 32000 },
+      { id: 'vendor/silent' },
+      { id: 'vendor/vllm-style', declaredContextWindow: 32768 },
+      { id: 'vendor/window-style', declaredContextWindow: 131072, declaredMaxOutputTokens: 8192 }
+    ])
+  })
+
   it('uses API error messages and accepts singular or standard model payloads', async () => {
     const fetcher = vi.fn(async () => jsonResponse({ error: '你的接入 Key 尚未签发' }, 500)) as unknown as typeof fetch
     await expect(pollDeviceCode('https://site.example.com', 'K7M3QX', new AbortController().signal, fetcher))
@@ -240,4 +296,14 @@ describe('device integration protocol', () => {
     expect(parseModelPayload({ data: [{ id: 'gpt-5.6-terra' }, { id: 'gpt-5.6-terra' }, 'other-model'] }))
       .toEqual([{ id: 'gpt-5.6-terra' }, { id: 'other-model' }])
   })
+})
+
+it('exchanges the account credential for a valid image routing session and limits the legacy fallback to missing endpoints', async () => {
+  const credentials = { siteUrl: 'https://account.example.com', apiKey: 'fixture-account' }
+  const signal = new AbortController().signal
+  const exchange = vi.fn(async () => Response.json({ success: true, data: { routingToken: 'fixture-route', routingTokenExpiresAt: new Date(Date.now() + 60000).toISOString() } }))
+  await expect(imageRoutingToken(credentials, signal, exchange)).resolves.toBe('fixture-route')
+  expect(exchange).toHaveBeenCalledWith('https://account.example.com/api/device/session', expect.objectContaining({ method: 'POST', headers: expect.objectContaining({ Authorization: 'Bearer fixture-account' }) }))
+  await expect(imageRoutingToken(credentials, signal, async () => new Response('', { status: 404 }))).resolves.toBe('fixture-account')
+  await expect(imageRoutingToken(credentials, signal, async () => new Response('', { status: 401 }))).rejects.toThrow('HTTP 401')
 })

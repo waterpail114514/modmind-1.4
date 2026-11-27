@@ -77,6 +77,15 @@ export interface CreationLogRecord { id: string; source: string; createdAt: stri
 export interface CreationBuild { id: string; path: string; sha256?: string; createdAt: string; configurationHash: string; sourceHash?: string; status: 'running' | 'built' | 'failed' | 'cancelled' | 'stale'; detail?: string }
 export interface CreationCheck { id: string; buildId?: string; sessionId?: string; stage: 'startup' | 'joined' | 'interaction' | 'visual' | 'user'; passed: boolean; detail: string; createdAt: string; evidenceId?: string }
 export type CreationDeliveryStatus = 'partial' | 'awaiting-verification' | 'blocked' | 'complete' | 'cancelled'
-export interface CreationTaskRecord { id: string; conversationId?: string; requestEvidence: string; observations: string; createdAt: string; failure: boolean; latestBuildIdAtRequest?: string; answer?: string; hypothesis?: string; delivery?: { status: CreationDeliveryStatus; remaining: string[]; evidenceIds: string[] }; targets?: CreationTargetRecord[]; usage?: { input: number; cached: number; output: number }; elapsedMs?: number }
+export interface CreationTaskOutcome {
+  status: 'completed' | 'failed' | 'cancelled'
+  finishedAt: string
+  changedFiles: string[]
+  buildVerified: boolean
+  runtimeVerified: boolean
+  warnings: string[]
+  error?: string
+}
+export interface CreationTaskRecord { id: string; conversationId?: string; requestEvidence: string; observations: string; createdAt: string; failure: boolean; latestBuildIdAtRequest?: string; answer?: string; outcome?: CreationTaskOutcome; hypothesis?: string; delivery?: { status: CreationDeliveryStatus; remaining: string[]; evidenceIds: string[] }; targets?: CreationTargetRecord[]; usage?: { input: number; cached: number; output: number }; elapsedMs?: number }
 export interface CreationTargetRecord { path: string; projectId?: string; before: Record<string, string>; changedFiles?: string[]; artifacts?: Array<{ path: string; sha256: string }>; missing?: string[] }
 export interface CreationState { revision: number; requirements: CreationRequirement[]; logs: CreationLogRecord[]; builds: CreationBuild[]; checks: CreationCheck[]; tasks: CreationTaskRecord[] }

@@ -70,6 +70,16 @@ describe('Blockbench production actions', () => {
       .toMatchObject({type: 'add-ik-target'})
   })
 
+  it('accepts box UV offsets and explicit UV mode changes and rejects conflicting inputs', () => {
+    const target = {type: 'update-cube-faces', cubeName: 'body'} as const
+    expect(validateAction({...target, uvOffset: [8, 12]})).toMatchObject({uvOffset: [8, 12]})
+    expect(validateAction({...target, boxUv: false, faces: {north: {uv: [8, 8, 12, 12]}}}))
+      .toMatchObject({boxUv: false})
+    expect(() => validateAction({...target, boxUv: false, uvOffset: [0, 0]})).toThrow(/requires Box UV/)
+    expect(() => validateAction({...target, uvOffset: [2048, 0]})).toThrow(/Box UV offset/)
+    expect(() => validateAction(target)).toThrow(/requires faces, boxUv, or uvOffset/)
+  })
+
   it('rejects incomplete topology, unsafe UV edits, and ambiguous rig actions', () => {
     expect(() => validateAction({
       type: 'add-mesh', name: 'broken', vertices: {a: [0, 0, 0], b: [1, 0, 0], c: [0, 1, 0]},

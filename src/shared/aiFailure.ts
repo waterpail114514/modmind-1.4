@@ -50,7 +50,10 @@ export function describeAiFailureForUser(error: unknown): string {
   if (statusIn(message, 401) || /凭证已失效|authentication fails|unauthorized|api key.*invalid/i.test(message)) {
     return 'AI 凭证无效或已过期，请重新连接账号。'
   }
-  if (statusIn(message, 402) || /额度不足|余额不足|payment required/i.test(message)) {
+  if (/(?:key|密钥).{0,30}额度(?:已)?(?:用完|耗尽)/i.test(message)) {
+    return '当前 API Key 的额度已用完，请到供应商的 API 密钥页调整额度或更换 Key。'
+  }
+  if (statusIn(message, 402) || /额度不足|余额不足|额度(?:已)?(?:用完|耗尽)|insufficient_quota|quota.{0,20}exhausted|payment required/i.test(message)) {
     return 'AI 余额或额度不足，请检查账号用量。'
   }
   if (statusIn(message, 403) || /没有.*模型.*访问权限|forbidden|model.{0,30}permission/i.test(message)) {

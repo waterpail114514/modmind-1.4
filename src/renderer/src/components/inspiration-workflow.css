@@ -19,7 +19,8 @@
 .inspiration-question-options { display: flex; flex-wrap: wrap; gap: 7px; margin-bottom: 10px; }
 .inspiration-question-options button { padding: 7px 12px; font: inherit; border: 1px solid var(--theme-line); border-radius: 6px; background: var(--theme-surface); color: var(--theme-text); cursor: pointer; }
 .inspiration-question-options button[aria-pressed='true'] { background: var(--theme-selected); }
-.inspiration-workflow-questions input { width: 100%; box-sizing: border-box; padding: 9px; font: inherit; }
+.inspiration-workflow-questions input { width: 100%; box-sizing: border-box; padding: 9px 14px; border: 1px solid var(--theme-line); border-radius: 16px; background: var(--theme-surface); color: var(--theme-text); font: inherit; }
+.inspiration-workflow-questions input:focus { border-color: var(--theme-focus); }
 .inspiration-workflow-questions > button { justify-self: start; font: inherit; }
 .inspiration-workflow-suggestions { margin-top: 16px; font-size: 14px; }
 .inspiration-workflow-suggestions > div { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 0; border-bottom: 1px solid var(--theme-line); }

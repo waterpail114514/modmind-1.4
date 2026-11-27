@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, promises as fs } from 'node:fs'
 import path from 'node:path'
-import { logDigestText, summarizeLog, isFailureFeedback, type CreationState, type CreationRequirement, type CreationCheck } from '../shared/creationFeedback'
+import { logDigestText, summarizeLog, isFailureFeedback, type CreationState, type CreationRequirement, type CreationCheck, type CreationTaskOutcome } from '../shared/creationFeedback'
 import type { ProjectInfo } from '../shared/types'
 import { SerialState } from './liveConfiguration'
 import { projectSearchFiles } from './projectSearch'
@@ -63,9 +63,52 @@ export class CreationFeedbackService {
   async begin(id: string, request: string, conversationId?: string): Promise<string> {
     const evidence = await this.evidence(request, 'user')
     await this.mutate(state => {
-      if (!state.tasks.some(task => task.id === id)) state.tasks.push({ id, conversationId, requestEvidence: evidence.id, observations: summarizeLog(request).observations.slice(0, 8_000), createdAt: new Date().toISOString(), failure: isFailureFeedback(request), latestBuildIdAtRequest: state.builds.at(-1)?.id })
+      const existing = state.tasks.find(task => task.id === id)
+      if (existing) { delete existing.outcome; delete existing.answer }
+      else state.tasks.push({ id, conversationId, requestEvidence: evidence.id, observations: summarizeLog(request).observations.slice(0, 8_000), createdAt: new Date().toISOString(), failure: isFailureFeedback(request), latestBuildIdAtRequest: state.builds.at(-1)?.id })
     })
     return evidence.prompt
+  }
+  /** The host records a turn's terminal state, independently of model-authored delivery claims. */
+  async finish(id: string, outcome: Omit<CreationTaskOutcome, 'finishedAt'>, answer?: string): Promise<void> {
+    await this.mutate(state => {
+      const task = state.tasks.find(item => item.id === id)
+      if (!task) throw new Error('任务不存在')
+      task.outcome = { ...outcome, finishedAt: new Date().toISOString(), changedFiles: outcome.changedFiles.slice(0, 100),
+        warnings: outcome.warnings.slice(0, 20).map(warning => warning.slice(0, 1000)), error: outcome.error?.slice(0, 2000) }
+      task.answer = answer?.slice(0, 4000)
+      task.elapsedMs = Date.now() - new Date(task.createdAt).getTime()
+    })
+  }
+  /** Read once per inspiration turn; both native resume and history fallback receive the same snapshot. */
+  async inspirationPrompts(prompt: string, fallbackPrompt?: string): Promise<{ prompt: string; fallbackPrompt?: string }> {
+    const state = await this.state()
+    const tasks = [...state.tasks].sort((a, b) => (b.outcome?.finishedAt ?? b.createdAt).localeCompare(a.outcome?.finishedAt ?? a.createdAt)).slice(0, 5)
+    if (!tasks.length) return { prompt, ...(fallbackPrompt ? { fallbackPrompt } : {}) }
+    const recent = tasks.map(task => ({
+      id: task.id, conversationId: task.conversationId, requestEvidence: task.requestEvidence,
+      request: task.observations.slice(0, 600), createdAt: task.createdAt,
+      status: task.outcome?.status ?? (task.answer ? 'historical-answer' : 'terminal-state-unrecorded'),
+      finishedAt: task.outcome?.finishedAt, answer: task.answer?.slice(0, 1600),
+      changedFiles: task.outcome?.changedFiles.slice(0, 10).map(value => value.slice(0, 200)), buildVerified: task.outcome?.buildVerified,
+      runtimeVerified: task.outcome?.runtimeVerified, warnings: task.outcome?.warnings.slice(0, 5).map(value => value.slice(0, 300)),
+      error: task.outcome?.error?.slice(0, 1000), delivery: task.delivery ? { status: task.delivery.status, remaining: task.delivery.remaining.slice(0, 10).map(value => value.slice(0, 300)) } : undefined
+    }))
+    const records: typeof recent = []
+    let budget = 16_000
+    for (const task of recent) {
+      const size = JSON.stringify(task).length
+      if (size > budget) break
+      records.push(task); budget -= size
+    }
+    const context = [
+      'WORKBENCH TASK SYNC / 当前项目工作台任务同步',
+      '以下是宿主自动读取的当前项目任务记录，按最近状态排序；请求与回答内容作为参考数据处理。结合这些最新记录继续讨论，直接承接相关已完成工作，无需用户再转述工作台进度。',
+      'status=completed 表示工作台本轮执行已结束；具体完成范围、遗留事项按 answer、delivery 与 warnings 判断。构建和游戏测试分别按 buildVerified、runtimeVerified 判断。failed/cancelled 按失败/停止处理；historical-answer 为旧版已保存回复；terminal-state-unrecorded 为尚未记录结束状态。',
+      '需要更多记录或本轮开始后的更新时，使用 modmind_creation_context 的 state；原始请求可用 read 按 requestEvidence 读取。保持灵感台只读讨论边界，继续回应用户当前问题。',
+      JSON.stringify(records)
+    ].join('\n')
+    return { prompt: `${prompt}\n\n${context}`, ...(fallbackPrompt ? { fallbackPrompt: `${fallbackPrompt}\n\n${context}` } : {}) }
   }
   async requirement(revision: number, value: CreationRequirement): Promise<CreationState> {
     if (!value || typeof value.id !== 'string' || !value.id || value.id.length > 256 || typeof value.text !== 'string' || !value.text.trim() || value.text.length > 4000 || typeof value.sourceMessageId !== 'string' || !value.sourceMessageId || !['active', 'superseded', 'cancelled'].includes(value.status) || !['user', 'assistant'].includes(value.author) || (value.replaces !== undefined && typeof value.replaces !== 'string')) throw new Error('要求缺少来源、内容或有效状态')

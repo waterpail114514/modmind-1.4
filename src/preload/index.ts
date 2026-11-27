@@ -1,8 +1,8 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
-import { MAX_AI_ATTACHMENTS, MAX_INLINE_ATTACHMENT_BYTES, type AiAttachmentSource } from '../shared/aiAttachments'
+import { MAX_INLINE_ATTACHMENT_BYTES, type AiAttachmentSource } from '../shared/aiAttachments'
 import { diagnosticErrorPayload } from '../shared/diagnostics'
 import { presentClientResult } from '../shared/clientResult'
-import type { AgentSettings, AiCreateCodeOptions, AiExecutionProfile, AiOutputEvent, AppDialogRequest, BeginnerAiPreferences, BeginnerCodexProgress, ConversationCreateInput, ConversationDocument, ConversationForkInput, ConversationSummary, DetectedJavaHome, DeviceConnectionState, DetachedWindowTarget, DiagnosticPageSnapshot, ExistingProjectAdoptInput, ExistingProjectInspectionProgress, ExternalAgentConfiguration, ExternalAgentKind, JavaProbeOutcome, McpBridgeState, ModMindApi, ModpackModuleSide, PipelineEvent, ProjectCreateInput, ProjectInfo, ProjectMigrationInput, ProjectRenameInput, RemoteConnectionState, SidebarViewId, AiSurface, SnapshotStorageInfo } from '../shared/types'
+import type { AgentSettings, AiCreateCodeOptions, AiExecutionProfile, AiOutputEvent, AppDialogRequest, BeginnerAiPreferences, BeginnerCodexProgress, ConversationCreateInput, ConversationDocument, ConversationForkInput, ConversationSummary, DetectedJavaHome, DeviceConnectionState, DetachedWindowTarget, DiagnosticPageSnapshot, ExistingProjectAdoptInput, ExistingProjectInspectionProgress, ExternalAgentConfiguration, ExternalAgentKind, CodexProfileInput, JavaProbeOutcome, McpBridgeState, ModMindApi, ModpackModuleSide, PipelineEvent, ProjectCreateInput, ProjectInfo, ProjectMigrationInput, ProjectRenameInput, RemoteConnectionState, SidebarViewId, AiSurface, SnapshotStorageInfo } from '../shared/types'
 import type { ImageGenerationRequest, ImageProcessingOptions, ImageStudioSettingsInput } from '../shared/imageStudio'
 import type { BlockbenchAction, BlockbenchAssetMetadata, BlockbenchAssetSaveRequest, BlockbenchBounds, BlockbenchCaptureRequest } from '../shared/blockbench'
 import type { AssetIntentProgram, AssetRefinementProgram } from '../shared/assetIntent'
@@ -82,6 +82,11 @@ window.addEventListener('DOMContentLoaded', () => {
 
 const api: ModMindApi = {
   itemEditor: {
+    onChanged: listener => {
+      const handler = (_event: Electron.IpcRendererEvent, change: import('../shared/itemEditor').ItemEditorChange): void => listener(change)
+      ipcRenderer.on('itemEditor:changed', handler)
+      return () => ipcRenderer.removeListener('itemEditor:changed', handler)
+    },
     list: (projectPath: string) => invoke('itemEditor:list', projectPath),
     catalog: (projectPath: string) => invoke('itemEditor:catalog', projectPath),
     save: (projectPath: string, input: import('../shared/itemEditor').ItemEditorSaveInput) => invoke('itemEditor:save', projectPath, input),
@@ -376,12 +381,14 @@ const api: ModMindApi = {
   diagnostics: {
     reportError: (error, operation = 'page-error') => sendRendererDiagnostic({ subsystem: 'renderer', operation, phase: 'error', level: 'error', message: error.message, error }),
     reportEvent: event => sendRendererDiagnostic({ subsystem: 'renderer-ui', operation: event.operation, phase: 'event', message: event.operation, data: event.data }),
+    savePageSnapshot: page => invoke('diagnostics:savePageSnapshot', page),
     pickAttachments: () => invoke('diagnostics:pickAttachments'),
     readState: limit => invoke('diagnostics:readState', limit),
     exportLogs: (pages, options) => invoke('diagnostics:exportLogs', pages, options)
   },
   device: {
     getState: () => invoke('device:getState'),
+    getProfile: (force?: boolean) => invoke('device:getProfile', force),
     authorize: () => invoke('device:authorize'),
     cancelAuthorization: () => invoke('device:cancelAuthorization'),
     disconnectLocal: () => invoke('device:disconnectLocal'),
@@ -426,7 +433,7 @@ const api: ModMindApi = {
     createCode: (prompt: string, sessionId?: string, backend?: AgentSettings['codingBackend'], executionProfile?: AiExecutionProfile, options?: AiCreateCodeOptions) => invoke('ai:createCode', prompt, sessionId, backend, executionProfile, options),
     pickAttachments: (kind, projectPath) => invoke('ai:pickAttachments', kind, projectPath),
     importAttachments: async (files, projectPath) => {
-      if (!Array.isArray(files) || files.length > MAX_AI_ATTACHMENTS) throw new Error(`一次最多上传 ${MAX_AI_ATTACHMENTS} 个附件`)
+      if (!Array.isArray(files)) throw new Error('附件数据无效')
       const sources: AiAttachmentSource[] = await Promise.all(files.map(async (file) => {
         const filePath = webUtils.getPathForFile(file)
         if (filePath) return { path: filePath }
@@ -440,8 +447,9 @@ const api: ModMindApi = {
     clearQuotaCredentials: () => invoke('ai:clearQuotaCredentials'),
     getRecovery: (projectPath?: string) => invoke('ai:getRecovery', projectPath),
     getProjectTaskState: (projectPath?: string) => invoke('ai:getProjectTaskState', projectPath),
-    resumeRecovery: (projectPath?: string, conversationId?: string, features?: import('../shared/workbenchFeatures').WorkbenchFeatures) => invoke('ai:resumeRecovery', projectPath, conversationId, features),
-    switchBackend: (backend: AgentSettings['codingBackend'], projectPath?: string, sessionScope?: string, switchId?: number) => invoke('ai:switchBackend', backend, projectPath, sessionScope, switchId),
+    updateModelSelection: (selection: import('../shared/aiSelection').SurfaceAiSelection, target: { projectPath: string; surface: 'workspace' | 'inspiration'; conversationId: string }) => invoke('ai:updateModelSelection', selection, target),
+    resumeRecovery: (projectPath?: string, conversationId?: string, features?: import('../shared/workbenchFeatures').WorkbenchFeatures, modelSelection?: import('../shared/aiSelection').SurfaceAiSelection) => invoke('ai:resumeRecovery', projectPath, conversationId, features, modelSelection),
+    switchBackend: (backend: AgentSettings['codingBackend'], projectPath?: string, sessionScope?: string, switchId?: number, modelSelection?: import('../shared/aiSelection').SurfaceAiSelection) => invoke('ai:switchBackend', backend, projectPath, sessionScope, switchId, modelSelection),
     onBackendReady: (listener) => {
       const handler = (_event: Electron.IpcRendererEvent, value: Parameters<typeof listener>[0]): void => listener(presentResult(value, 'ai:backendReady'))
       ipcRenderer.on('ai:backendReady', handler)
@@ -495,7 +503,12 @@ const api: ModMindApi = {
     history: (kind: ExternalAgentKind) => invoke('external-agents:history', kind),
     install: (kind: ExternalAgentKind) => invoke('external-agents:install', kind),
     openDocs: (kind: ExternalAgentKind) => invoke('external-agents:openDocs', kind),
-    launch: (kind: ExternalAgentKind) => invoke('external-agents:launch', kind)
+    launch: (kind: ExternalAgentKind) => invoke('external-agents:launch', kind),
+    listProfiles: () => invoke('external-agents:listProfiles'),
+    saveProfile: (profile: CodexProfileInput) => invoke('external-agents:saveProfile', profile),
+    deleteProfile: (id: string) => invoke('external-agents:deleteProfile', id),
+    setActiveProfile: (id: string) => invoke('external-agents:setActiveProfile', id),
+    testConnection: (input: { baseUrl: string; apiKey?: string; id?: string }) => invoke('external-agents:testConnection', input)
   },
   blockbench: {
     show: (bounds: BlockbenchBounds) => invoke('blockbench:show', bounds),
@@ -692,6 +705,7 @@ const api: ModMindApi = {
     getSettings: () => invoke('image-studio:getSettings'),
     saveSettings: (settings: ImageStudioSettingsInput) => invoke('image-studio:saveSettings', settings),
     capabilities: () => invoke('image-studio:capabilities'),
+    cancelGeneration: (cancelRequestId: string) => invoke('image-studio:generate', { cancelRequestId }),
     generate: (request: ImageGenerationRequest) => invoke('image-studio:generate', request),
     process: (operation: 'perfect-pixel' | 'remove-background', dataUrl: string, options?: ImageProcessingOptions) => invoke('image-studio:process', operation, dataUrl, options),
     history: () => invoke('image-studio:history'),

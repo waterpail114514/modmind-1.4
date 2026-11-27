@@ -202,18 +202,18 @@ describe('AppUpdateService', () => {
   })
 
   it('downloads a stable release, reports progress, and persists the verified metadata', async () => {
-    const files = await fixture('1.3.12')
+    const files = await fixture('1.5.0')
     const updateInfo = {
-      version: '1.3.12',
-      files: [{ url: 'ModMind-Setup-1.3.12.exe', sha512: files.sha512, size: 10 * 1024 * 1024 + 1 }],
-      path: 'ModMind-Setup-1.3.12.exe',
+      version: '1.5.0',
+      files: [{ url: 'ModMind-Setup-1.5.0.exe', sha512: files.sha512, size: 10 * 1024 * 1024 + 1 }],
+      path: 'ModMind-Setup-1.5.0.exe',
       sha512: files.sha512,
       releaseDate: '2026-08-25T00:00:00.000Z'
     }
     const updater = new FakeUpdater({ isUpdateAvailable: true, updateInfo, versionInfo: updateInfo }, files.installer)
     const notifyDownloaded = vi.fn()
     const service = new AppUpdateService({
-      currentVersion: '2.0.0-beta.5',
+      currentVersion: '1.5.0-preview.1',
       updateUrl: 'https://updates.example.com/',
       userDataPath: files.userData,
       isPackaged: true,
@@ -224,25 +224,25 @@ describe('AppUpdateService', () => {
       notifyDownloaded
     })
     service.setAvailableUpdate({
-      currentVersion: '2.0.0-beta.5',
-      latestVersion: '1.3.12',
+      currentVersion: '1.5.0-preview.1',
+      latestVersion: '1.5.0',
       currentChannel: 'beta',
       targetChannel: 'stable',
       updateAvailable: true
     })
 
     await expect(service.downloadUpdate()).resolves.toMatchObject({
-      phase: 'downloaded', latestVersion: '1.3.12', downloadedBytes: 10 * 1024 * 1024 + 1
+      phase: 'downloaded', latestVersion: '1.5.0', downloadedBytes: 10 * 1024 * 1024 + 1
     })
     expect(updater.feed).toMatchObject({ provider: 'generic', channel: 'latest', url: 'https://updates.example.com/' })
     expect(updater.allowPrerelease).toBe(false)
-    expect(updater.allowDowngrade).toBe(true)
-    expect(notifyDownloaded).toHaveBeenCalledWith('1.3.12')
-    await expect(fs.readFile(path.join(files.userData, 'pending-app-update.json'), 'utf8')).resolves.toContain('ModMind-Setup-1.3.12.exe')
+    expect(updater.allowDowngrade).toBe(false)
+    expect(notifyDownloaded).toHaveBeenCalledWith('1.5.0')
+    await expect(fs.readFile(path.join(files.userData, 'pending-app-update.json'), 'utf8')).resolves.toContain('ModMind-Setup-1.5.0.exe')
 
     const beforeImmediateInstall = vi.fn()
     const immediateService = new AppUpdateService({
-      currentVersion: '2.0.0-beta.5',
+      currentVersion: '1.5.0-preview.1',
       updateUrl: 'https://updates.example.com/',
       userDataPath: files.userData,
       isPackaged: true,
@@ -253,7 +253,7 @@ describe('AppUpdateService', () => {
       notifyDownloaded: vi.fn()
     })
     immediateService.setAvailableUpdate({
-      currentVersion: '2.0.0-beta.5', latestVersion: '1.3.12', currentChannel: 'beta', targetChannel: 'stable', updateAvailable: true
+      currentVersion: '1.5.0-preview.1', latestVersion: '1.5.0', currentChannel: 'beta', targetChannel: 'stable', updateAvailable: true
     })
     await immediateService.downloadUpdate()
     await expect(immediateService.installDownloadedUpdate()).resolves.toBe(true)
@@ -264,7 +264,7 @@ describe('AppUpdateService', () => {
     const beforeRestartInstall = vi.fn()
     const quit = vi.fn()
     const restartedService = new AppUpdateService({
-      currentVersion: '2.0.0-beta.5',
+      currentVersion: '1.5.0-preview.1',
       updateUrl: 'https://updates.example.com/',
       userDataPath: files.userData,
       isPackaged: true,
@@ -279,6 +279,30 @@ describe('AppUpdateService', () => {
     expect(launchInstaller).toHaveBeenCalledWith(files.installer)
     expect(beforeRestartInstall).toHaveBeenCalledOnce()
     expect(quit).toHaveBeenCalledOnce()
+  })
+
+  it.each(['startup', 'manual'] as const)('rejects an older stable installer cached before the preview upgrade during %s installation', async trigger => {
+    const files = await fixture('1.4.14')
+    const info = { version: '1.4.14', files: [], path: '', sha512: files.sha512, releaseDate: '' }
+    const updater = new FakeUpdater({ isUpdateAvailable: true, updateInfo: info, versionInfo: info }, files.installer)
+    const launchInstaller = vi.fn(async () => undefined), beforeInstall = vi.fn(), quit = vi.fn()
+    const service = new AppUpdateService({
+      currentVersion: '1.5.0-preview.1', updateUrl: 'https://updates.example.com/', userDataPath: files.userData,
+      isPackaged: true, platform: 'win32', updater: updater as unknown as AppUpdater,
+      beforeInstall, quit, notifyDownloaded: vi.fn(), launchInstaller
+    })
+    await fs.mkdir(files.userData, { recursive: true })
+    const marker = path.join(files.userData, 'pending-app-update.json')
+    await fs.writeFile(marker, JSON.stringify({
+      schemaVersion: 1, targetVersion: '1.4.14', installerPath: files.installer,
+      sha512: files.sha512, downloadedAt: new Date().toISOString()
+    }))
+    await expect(trigger === 'startup' ? service.installPendingUpdateOnStartup() : service.installDownloadedUpdate()).resolves.toBe(false)
+    expect(launchInstaller).not.toHaveBeenCalled()
+    expect(updater.quitAndInstall).not.toHaveBeenCalled()
+    expect(beforeInstall).not.toHaveBeenCalled()
+    expect(quit).not.toHaveBeenCalled()
+    await expect(fs.stat(marker)).rejects.toMatchObject({ code: 'ENOENT' })
   })
 
   it('refuses downloads that were not offered by the version policy', async () => {

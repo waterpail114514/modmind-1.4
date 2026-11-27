@@ -563,7 +563,7 @@ export class ConversationStore {
   private async appendRouted(projectPath: string, kind: 'progress' | 'output', value: PipelineEvent | AiOutputEvent): Promise<PipelineEvent | AiOutputEvent> {
     if (!value.conversationId || !value.turnId || !Number.isSafeInteger(value.generation)) return value
     const immediate = kind === 'output'
-      ? (value as AiOutputEvent).kind !== 'delta'
+      ? (value as AiOutputEvent).kind !== 'delta' && !((value as AiOutputEvent).kind === 'reasoning' && (value as AiOutputEvent).reasoning?.phase === 'delta')
       : (value as PipelineEvent).stage === 'complete' || (value as PipelineEvent).stage === 'error'
     const record = await this.appendEvent(projectPath, value.conversationId, Number(value.generation), value.turnId, kind, value, value.runId, immediate)
     return { ...value, sequence: record.sequence, eventId: record.eventId }
@@ -689,7 +689,7 @@ export class ConversationStore {
     const events = [...merged.values()].sort((left, right) => left.sequence - right.sequence || left.eventId.localeCompare(right.eventId))
     const updatedAt = events.reduce((latest, event) => {
       const payload = event.payload && typeof event.payload === 'object' ? event.payload as Record<string, unknown> : {}
-      const terminal = event.kind === 'user' || (event.kind === 'output' && payload.kind !== 'delta') || (event.kind === 'progress' && (payload.stage === 'complete' || payload.stage === 'error'))
+      const terminal = event.kind === 'user' || (event.kind === 'output' && payload.kind !== 'delta' && !(payload.kind === 'reasoning' && (payload as Partial<AiOutputEvent>).reasoning?.phase === 'delta')) || (event.kind === 'progress' && (payload.stage === 'complete' || payload.stage === 'error'))
       return terminal && Date.parse(event.time) > Date.parse(latest) ? event.time : latest
     }, document.updatedAt)
     return { ...document, events, updatedAt, lastSequence: events.reduce((maximum, event) => Math.max(maximum, event.sequence), Math.max(0, document.lastSequence)) }

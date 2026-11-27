@@ -45,6 +45,11 @@ it('cancels preparation, deduplicates concurrent starts, and prevents stale proj
   const f = await fixture(), input = { operation: 'start', mode: 'rendered', withoutProjectMod: true }, owner = new AbortController()
   const start = await f.service.execute(f.project, 'session', input, owner.signal) as { sessionId: string }
   expect(await f.service.execute(f.project, 'session', input, owner.signal)).toMatchObject({ sessionId: start.sessionId })
+  const other = new AbortController()
+  await expect(f.service.execute(f.project, 'session', { ...input, username: 'PlayerB' }, other.signal)).rejects.toThrow('其他会话')
+  await expect(f.service.execute(f.project, 'session', { operation: 'stop', sessionId: start.sessionId }, other.signal)).rejects.toThrow('其他任务')
+  await f.service.stopForSignal(other.signal)
+  expect(f.runtime.stop).not.toHaveBeenCalled()
   await expect(f.service.execute(f.project, 'session', { ...input, width: 900 }, owner.signal)).rejects.toThrow('不同输入')
   await f.service.execute(f.project, 'session', { operation: 'stop', sessionId: start.sessionId }); await f.service.stop()
   expect(f.runtime.stop).toHaveBeenCalledOnce()

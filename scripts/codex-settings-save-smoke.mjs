@@ -73,7 +73,7 @@ async function openSettings() {
   if (await expert.count() && !await expert.locator('input').isChecked()) await expert.click()
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: 'AI 与图像', exact: true }).click()
-  await page.locator('#settings-ai').getByRole('button', { name: '本机 Codex', exact: true }).click()
+  await page.locator('#settings-ai').getByRole('button', { name: '自定义 API', exact: true }).click()
 }
 async function capture(name) {
   const section = page.locator('#settings-ai')

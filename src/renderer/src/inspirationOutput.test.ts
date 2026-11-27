@@ -4,6 +4,23 @@ import { describe, expect, it } from 'vitest'
 import { applyInspirationArtifact, buildInspirationRows, deleteInspirationTimelineItem, finalInspirationReply, inspirationConversationHandoff, inspirationStepStatus, replayInspirationEvents, rewindInspirationTimelineTo, settleInspirationCancellation, settleInspirationFailure, shouldResumeInspirationSession } from './inspirationOutput'
 
 describe('inspiration output settlement', () => {
+  it('restores a terminal quota protection notice as a warning after reopening the conversation', () => {
+    const content = '检测到异常扣费：一分钟内出现两次各超过 ◈30 的扣费'
+    const notice = { key: 'quota-charge-anomaly', detail: '已自动暂停，请停止此任务或换个对话。' }
+    const messages = replayInspirationEvents([], [{
+      eventId: 'quota-pause', conversationId: 'c', generation: 0, turnId: 't', sequence: 1,
+      kind: 'output', time: 'T', payload: { kind: 'warning', content, time: 'T', sessionId: 's', terminal: true, notice }
+    }])
+    expect(messages.at(-1)).toMatchObject({ content, notice, status: 'warning', isFinal: true })
+  })
+  it('keeps a quota protection pause as an actionable warning through IPC rejection settlement', () => {
+    const content = '检测到异常扣费：十分钟内至少三次扣费各超过 ◈30，且占该时段扣费的 70% 以上，当前任务已暂停。'
+    const result = settleInspirationFailure([
+      { role: 'assistant', content: '', status: 'streaming', isFinal: false, sessionId: 'quota-run' }
+    ], 'quota-run', content)
+    expect(result).toContainEqual(expect.objectContaining({ content, status: 'warning', isFinal: true,
+      notice: expect.objectContaining({ key: 'quota-charge-anomaly', detail: expect.stringContaining('换个对话') }) }))
+  })
   it('keeps the latest measured usage when cancelling and restoring a reply', () => {
     const usage = { model: 'gpt-6-sol', contextTokens: 21000, contextWindow: 1050000 }
     const stopped = settleInspirationCancellation([{ role: 'assistant', content: '', status: 'streaming', sessionId: 's', turnId: 't', usage }], 's')

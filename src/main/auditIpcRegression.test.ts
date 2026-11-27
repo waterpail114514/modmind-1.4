@@ -1,3 +1,4 @@
+import { normalizeAiModelSelection } from '../shared/aiSelection'
 import { readFileSync, promises as fs } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -92,7 +93,7 @@ describe('production IPC audit regressions', () => {
       requireProject: () => ({ path: '/isolated/project' }), activeWorkspaceRun: () => null, aiProjectKey: (value: string) => value,
       aiBackendSwitchCoordinator: new BackendSwitchCoordinator(), activeAiBackendSwitches: new Map(), AI_BACKEND_START_TIMEOUT_MS: 60_000,
       readSettings: async () => structuredClone(settings), assertBackendSwitchTargetReady: async () => { entered.resolve(); await ready.promise },
-      abortWorkspaceRuns: vi.fn(), waitForWorkspaceRunsToStop: async () => {},
+      normalizeAiModelSelection, runsForProject: () => [], abortWorkspaceRuns: vi.fn(), waitForWorkspaceRunsToStop: async () => {},
       readActiveAiTask: async () => recovery ? { taskId: 'task', sessionScope: 'scope', prompt: 'continue', startedAt: 'now' } : null,
       saveAgentSettings: vi.fn(async (input: any) => { settings = typeof input === 'function' ? input(settings) : input; return settings }),
       aiRunId: () => 'run', withAiRun: async (_run: unknown, _controller: unknown, run: () => Promise<unknown>) => run(),

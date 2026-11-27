@@ -39,7 +39,7 @@ export default function ComposerAiControl({ model, effort, models, allowedEffort
   useEffect(() => {
     if (!open) return
     const outside = (event: PointerEvent): void => { if (!panel.current?.contains(event.target as Node) && !trigger.current?.contains(event.target as Node)) setOpen(false) }
-    const escape = (event: KeyboardEvent): void => { if (event.key === 'Escape') { event.stopPropagation(); close() } }
+    const escape = (event: KeyboardEvent): void => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close() } }
     window.addEventListener('pointerdown', outside); window.addEventListener('keydown', escape)
     return () => { window.removeEventListener('pointerdown', outside); window.removeEventListener('keydown', escape) }
   }, [open])

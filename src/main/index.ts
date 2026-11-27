@@ -1,3 +1,8 @@
+import { DeviceAccount } from './deviceAccount'
+import { manualImageRequest } from './manualImageRequest'
+import { saveGeneratedImages } from './saveGeneratedImages'
+import { accountAppearance, type AccountAppearance, type AccountProfile } from '../shared/accountProfile'
+import { resolveRecoveryAiSelection } from '../shared/aiRecoverySelection'
 import { BackgroundMinecraftTestService } from './backgroundMinecraftTestService'
 import { deleteSnapshotSelection, snapshotListPage } from './snapshotBatchDelete'
 import type { SnapshotBatchDeleteResult } from '../shared/types'
@@ -23,7 +28,7 @@ import { importBackgroundMedia, pruneSavedBackgroundMedia, serveBackgroundMedia 
 import { summarizeLog } from '../shared/creationFeedback'
 import { CreationFeedbackService } from './creationFeedbackService'
 import { PlayerTestService } from './playerTestService'
-import { NativeMinecraftTestService } from './nativeMinecraftTestService'
+import { copyNativeTestInstance, NativeMinecraftTestService } from './nativeMinecraftTestService'
 import { nativeMcpFor } from './nativeMinecraftMcp'
 import { LocalTestService } from './localTestService'
 import { readServerProfile } from './serverCoreService'
@@ -41,6 +46,7 @@ import { runtimePlatformInfo } from '../shared/platform'
 import { normalizeAgentApprovalMode } from '../shared/agentApproval'
 import { WorkbenchApprovals } from './workbenchApprovals'
 import { configureAgentProtection, assertAgentWriteAllowed } from './agentProtection'
+import { QuotaChargeAnomalyError, QuotaChargeHistory, QuotaChargeMonitor, quotaChargeTarget } from './quotaChargeGuard'
 import { nativeToolDiagnostics } from './nativeToolDiagnostics'
 import { platformWindowOptions } from './platformWindow'
 import { installApplicationMenu } from './applicationMenu'
@@ -52,13 +58,15 @@ import { cleanupTerminalScripts } from './nativeTerminal'
 import { verifiedDownload } from './downloadService'
 import { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, nativeImage, Notification, protocol, safeStorage, screen, shell, Tray } from 'electron'
 import { collectDiagnosticEvidence } from './diagnosticEvidence'
+import { DiagnosticPageStore } from './diagnosticPageStore'
+import { installRendererRecovery } from './rendererRecovery'
 import { diagnosticValue } from './diagnosticContext'
 import { installNetworkDiagnostics } from './networkDiagnostics'
 import { readDiagnosticState, setContributionDiagnosticProvider } from './diagnosticState'
 import { ContributionService } from './contributionService'
 import { verifiedDiagnosticWrite } from './diagnosticFiles'
 import { osCrashEvidence } from './osCrashEvidence'
-import { DiagnosticAttachments, diagnosticExportOptions, exportRecoveryDiagnostics, writeDiagnosticArchive } from './diagnosticDelivery'
+import { DiagnosticAttachments, diagnosticExportOptions, exportRecoveryDiagnostics, collectDiagnosticArchive } from './diagnosticDelivery'
 import type { DiagnosticExportOptions } from '../shared/diagnostics'
 import { pluginDiagnosticSnapshot } from './pluginBridgeIntegration'
 import { electronApp, is, optimizer } from '@electron-toolkit/utils'
@@ -71,10 +79,12 @@ import path from 'node:path'
 import extractZip from './safeExtractZip'
 import { BlockbenchBridge } from './blockbenchBridge'
 import { readYsmSource } from './modelSourceService'
-import { MinecraftRuntimeManager, detectInstalledJavaHomes, probeJavaHomeInfo } from './minecraftRuntime'
+import { MinecraftRuntimeManager, detectInstalledJavaHomes, probeJavaHomeInfo, projectArtifactName } from './minecraftRuntime'
 import { HeadlessMcService, supportsHeadlessMc } from './headlessMcService'
 import { MappingService } from './mappingService'
 import { LoaderCatalog } from './loaderCatalog'
+import { findLocalLoaderProfiles, rememberLocalMinecraftSource, uniqueLocalLoaderVersion } from './localMinecraftRuntime'
+import { javaVersionForMinecraft } from './loaderCompatibility'
 import { descriptorPath, projectTemplateFiles } from './projectTemplates'
 import { ContentService } from './contentService'
 import { registerSoundLibraryIpc, soundServiceForProject } from './soundLibraryIpc'
@@ -109,7 +119,8 @@ import { isAddonPlatform, isJavaLoader, isServerPluginPlatform, platformLabel, P
 import { findPluginArtifact, parsePluginDescriptor } from './serverPluginService'
 import { registerServerPluginIpc } from './serverPluginIpc'
 import { registerResourcePackIpc } from './resourcePackIpc'
-import { importItemTexture, listManagedItems, removeManagedItem, saveManagedItem } from './itemEditorService'
+import { manageProjectItem, queryProjectItems } from './itemEditorOperations'
+import { importItemTexture, listManagedItems } from './itemEditorService'
 import { listVanillaItems } from './itemCatalogService'
 import type { ItemEditorSaveInput } from '../shared/itemEditor'
 import { serverPluginContext } from '../shared/serverPluginContext'
@@ -123,9 +134,11 @@ import { createPluginBridgeTarget, getPluginService, getPluginRuntime, importPlu
 import { PluginChatBridge } from './pluginChatBridge'
 import type { PluginDiagnostics, PluginOverlayWindowState, PluginSnapshot } from '../shared/plugins'
 import { clearPreparedCodexCredentials, ensureManagedCodexRuntime, isManagedCodexVersion, managedCodexExecutablePath, prepareCodex, type CodexServerConfig, type CodexSetupProgress } from './codexSetup'
-import { normalizeModelAutoCompactTokenLimits, normalizeModelContextWindows, validModelContext } from '../shared/modelContext'
+import { normalizeModelAutoCompactTokenLimits, normalizeModelContextWindows, normalizeDeclaredModelContextWindows, validModelContext } from '../shared/modelContext'
 import { resolveModelContextBudget } from './modelContextRegistry'
 import { resolveCodexAutoCompactTokenLimit, validateCodexAutoCompactTokenLimit } from './codexModelCatalog'
+import { codexProfileConfiguration, normalizeCodexProfile, synchronizeCodexProfiles } from './codexProfiles'
+import { ExternalAgentContextWindowError } from './agentContextWindow'
 import { modelReasoningCatalog } from './modelReasoningCatalog'
 import { normalizeAiModelSelection, settingsForAiSelection, type AiModelSelection } from '../shared/aiSelection'
 import { codexReasoningCapabilities, isReasoningEffort, normalizeReasoningEffortOptions, reasoningSelectionEffort, selectedReasoningEfforts } from '../shared/modelReasoning'
@@ -134,6 +147,7 @@ import { ModelImageCapabilities } from './modelImageCapabilities'
 import { verifyModelImageInput } from './modelImageVerification'
 import { BackendSwitchCoordinator } from './backendSwitchCoordinator'
 import { LiveConfiguration, SerialState, type ConfigurationRevision } from './liveConfiguration'
+import { LiveAiSelection } from './liveAiSelection'
 import { awaitWithAbort, throwIfAborted, waitForCondition } from './asyncControl'
 import {
   activeQuotaModelPreferences,
@@ -170,12 +184,16 @@ import {
   normalizeRelayBaseUrl,
   normalizeSiteUrl,
   openAiV1BaseUrl,
+  orderModelsForAgent,
   parseDeviceDeepLink,
   parseModelPayload,
   pollDeviceCode,
   queryDeviceUsage,
   requestDeviceCode,
   requestDeviceImageLease,
+  queryDeviceImageProvider,
+  imageRoutingToken,
+  type DeviceImageLease,
   sendDeviceFastMode,
   type CustomApiConfig
 } from './deviceIntegration'
@@ -210,6 +228,10 @@ import type {
   AiModelInfo,
   AiExecutionProfile,
   BeginnerAiPreferences,
+  CodexConnectionTestResult,
+  CodexProfile,
+  CodexProfileInput,
+  CodexProfileSummary,
   AgentSettings,
   AppDialogRequest,
   AppVersionCheckResult,
@@ -261,18 +283,19 @@ import { importModpackModule } from './modpackModuleImport'
 import { readModpackModuleProject } from './modpackService'
 import { curseForgePackResolver, installCurseForgePack, readCurseForgePackState } from './curseForgePackService'
 import { ModProviderRegistry } from './modProviderService'
+import { scanModpackDependencies, installModpackDependencies } from './modpackDependencies'
 import { applyModpackPlan, planModpack } from './modpackPlanner'
 import { auditModpackLock, manageModpackLock, readModpackLock } from './modpackLockService'
 import { applyKeybindPreset, readKeybindState, readPatchouliBooks, writeFtbQuestChapter, writePatchouliBook } from './modpackContentService'
 import { listFtbQuestBackups, readFtbQuestBook, restoreFtbQuestBackup, saveFtbQuestBook } from './ftbQuestBookService'
 import { inspectFtbQuestIcon, refreshFtbQuestResources, resolveFtbQuestDependencyTexture, resolveFtbQuestIcon, resolveFtbQuestItemNames, resolveFtbQuestShapes } from './ftbquesticonservice'
 import { downloadModpackContent, importModpackContent, listModpackContent, modpackContentProjectPath, removeModpackContent } from './modpackContentInventoryService'
-import { addServerPackMods, buildServerPack, createServerPackArchive, installServerRuntime, readExistingServerPack, readServerPackManifest, removeServerPackMod, serverRuntimeDownloadDescription } from './serverPackService'
+import { addServerPackMods, buildServerPack, createServerPackArchive, readExistingServerPack, readServerPackManifest, removeServerPackMod, serverRuntimeDownloadDescription } from './serverPackService'
 import { SERVER_PACK_CREATOR_MIN_JAVA } from './serverPackCreatorService'
 import type { buildAndJoinServer, runServerScenario, ServerJoinVerificationResult } from './serverVerificationService'
 import { ServerFixtureService } from './serverFixtureService'
 import { IsolatedServerScenarioService } from './isolatedServerScenarioService'
-import { installFixtureRuntime } from './serverFixtureRuntime'
+import { installCachedServerRuntime, installFixtureRuntime } from './serverFixtureRuntime'
 import { LocalServerManager } from './localServerService'
 import { applyOptimizationProfile, BUILTIN_OPTIMIZATION_PROFILES } from './optimizationService'
 import { McmodService, readManualModRequirements, saveManualModRequirements } from './mcmodService'
@@ -282,12 +305,14 @@ import { assertSeparateMigrationTrees } from './migrationPathSafety'
 import { reviewAiAction, type AiReviewerConfig } from './aiReviewer'
 import { RemoteControllerAgent, type RemoteAppAction, type RemoteAppState, type RemoteProjectSummary, type RemoteQuotaConfig } from './remoteAgentController'
 import { RemoteClientService, remoteEndpointFromSite, type RemoteServerCancel } from './remoteClientService'
-import { DiagnosticArchiveCollector, summarizeDiagnosticDirectory } from './diagnosticArchive'
+import { summarizeDiagnosticDirectory } from './diagnosticArchive'
 import { diagnosticJournal, installConsoleDiagnosticCapture, installProcessDiagnosticHandlers, redactDiagnosticText } from './diagnosticLog'
 import { DiagnosticSession } from './diagnosticSession'
+import { appendDiagnosticJsonl } from './diagnosticLogFile'
 import { diagnosticHandle, diagnosticIpcOperations } from './diagnosticIpc'
 import { downloadActivities } from './downloadActivityService'
 import { AppUpdateService, normalizeAppUpdateUrl } from './appUpdateService'
+import { checkPublishedAppVersion } from './appReleaseSource'
 import { AppChangelogService } from './appChangelogService'
 import { prepareCleanReinstall, prepareOverwriteReinstall } from './appReinstall'
 import { inspectForDecompilation, listCachedSourceFiles, readCachedSourceFile, runDecompilation, scanReferencesForJar, type DecompileRunRequest } from './decompilePipeline'
@@ -306,6 +331,7 @@ if (process.argv.includes('--macos-smoke-check') && process.env.MODMIND_SMOKE_RO
 
 const diagnosticRecoveryTarget = process.argv.find(argument => argument.startsWith('--export-diagnostics='))?.slice('--export-diagnostics='.length)
 const diagnosticAttachments = new DiagnosticAttachments()
+const diagnosticPages = new DiagnosticPageStore(path.join(app.getPath('logs'), 'diagnostic-pages', diagnosticJournal.sessionId))
 configureAgentProtection([
   app.getAppPath(), app.getPath('userData'), app.getPath('logs'),
   ...(app.isPackaged ? [path.dirname(process.execPath), process.resourcesPath] : []),
@@ -531,7 +557,7 @@ const pendingDeviceDeepLinks = new DeviceDeepLinkQueue(handleDeviceDeepLink)
 let shutdownPromise: Promise<void> | null = null
 let shutdownComplete = false
 const minecraftDownloadActivityIds = new Map<string, { id: string; projectPath: string; stage: MinecraftRuntimeEvent['stage'] }>()
-const DEFAULT_APP_UPDATE_URL = 'https://etherup.cn-nb1.rains3.com/'
+const DEFAULT_APP_UPDATE_URL = 'https://mmdesktop.cn-nb1.rains3.com/releases/modmind-desktop/1.4/stable/'
 
 downloadActivities.subscribe((snapshot) => {
   for (const window of BrowserWindow.getAllWindows()) {
@@ -720,6 +746,7 @@ function shutdownApplication(): Promise<void> {
   closeRequestInFlight = false
   resolveCloseChoice?.({ behavior: 'cancel', remember: false })
   resolveCloseChoice = null
+  nativeDeviceAccount?.close()
   beginProcessShutdown()
   verifiedDownload.beginShutdown()
   const contributionShutdown = contributionService?.shutdown().catch(() => undefined)
@@ -772,8 +799,6 @@ function isToolDataDirectory(name: string): boolean {
   return name === '.modmind'
 }
 
-const MAX_AI_ATTACHMENT_FILES = 8
-
 function isImageAttachment(name: string): boolean {
   return /\.(?:png|jpe?g|webp|gif|bmp|svg)$/i.test(name)
 }
@@ -820,7 +845,7 @@ async function validateAiAttachments(attachments: AiAttachment[], requestedProje
   const canonicalAttachmentDirectory = await fs.realpath(attachmentDirectory).catch(() => path.resolve(attachmentDirectory))
   const validated: AiAttachment[] = []
   const seen = new Set<string>()
-  for (const attachment of attachments.slice(0, MAX_AI_ATTACHMENT_FILES)) {
+  for (const attachment of attachments) {
     if (!attachment || typeof attachment.path !== 'string' || typeof attachment.id !== 'string' || typeof attachment.name !== 'string') continue
     const relativePath = attachment.path.slice(0, 8_192).replaceAll('\\', '/')
     if (/[\0\r\n]/.test(relativePath)) continue
@@ -950,7 +975,7 @@ function requireGiteeBuildService(): GiteeBuildService {
   return giteeBuildService
 }
 
-interface StoredDeviceCredentials {
+interface StoredDeviceCredentials extends AccountAppearance {
   version: 1 | 2
   siteUrl: string
   baseUrl: string
@@ -972,6 +997,7 @@ interface DeviceCredentials extends Omit<StoredDeviceCredentials, 'encryptedApiK
 
 let deviceAuthorizationController: AbortController | null = null
 const quotaConfiguration = new LiveConfiguration()
+const quotaChargeHistory = new QuotaChargeHistory()
 const deviceStateWrites = new SerialState()
 const preferenceWrites = deviceStateWrites
 let transientDeviceState: DeviceConnectionState | null = null
@@ -1005,6 +1031,10 @@ function deviceProfileKey(credentials: DeviceCredentials): string {
   return quotaProfileKey(credentials.siteUrl, credentials.username, credentials.provider === 'custom'
     ? `${openAiV1BaseUrl(credentials.baseUrl)}#${credentials.providerId}`
     : openAiV1BaseUrl(credentials.baseUrl))
+}
+
+function imageAccountIdentity(credentials: DeviceCredentials | null): string {
+  return credentials ? createHash('sha256').update(JSON.stringify([credentials.siteUrl, credentials.username, credentials.apiKey])).digest('hex') : ''
 }
 
 function sameDeviceCredentials(left: DeviceCredentials | null, right: DeviceCredentials): boolean {
@@ -1089,9 +1119,7 @@ function disconnectedDeviceState(message?: string): DeviceConnectionState {
 }
 
 async function checkForAppUpdates(): Promise<AppVersionCheckResult> {
-  const siteUrl = configuredDeviceSiteUrl()
-  if (!siteUrl) throw new Error('未配置版本检查服务，暂时无法检查更新')
-  return checkAppVersion(siteUrl, app.getVersion(), AbortSignal.timeout(12_000))
+  return checkPublishedAppVersion(app.getVersion(), { offerStable20: true })
 }
 
 async function readDeviceCredentials(): Promise<DeviceCredentials | null> {
@@ -1149,7 +1177,7 @@ async function writeDeviceCredentialsUnlocked(credentials: Omit<DeviceCredential
 async function updateCurrentDeviceUsage(credentials: DeviceCredentials, usage: DeviceUsage): Promise<DeviceCredentials | null> {
   return deviceStateWrites.run(async () => {
     const current = await readDeviceCredentials()
-    return sameDeviceCredentials(current, credentials) ? writeDeviceCredentialsUnlocked({ ...current!, usage }) : null
+    return sameDeviceCredentials(current, credentials) ? writeDeviceCredentialsUnlocked({ ...current!, ...('avatarUrl' in usage ? accountAppearance(usage, current!.siteUrl) : {}), usage }) : null
   })
 }
 
@@ -1165,13 +1193,15 @@ async function removeCurrentDeviceCredentials(credentials: DeviceCredentials): P
 function publicDeviceState(credentials: DeviceCredentials): DeviceConnectionState {
   if (credentials.provider === 'custom') return {
     status: 'connected', configured: true, siteUrl: credentials.siteUrl,
-    username: credentials.username, provider: 'custom', providerId: credentials.providerId, model: credentials.model
+    username: credentials.username, provider: 'custom', providerId: credentials.providerId, model: credentials.model,
+    ...accountAppearance(credentials, credentials.siteUrl)
   }
   return {
     status: 'connected',
     configured: true,
     siteUrl: credentials.siteUrl,
     username: credentials.username,
+    ...accountAppearance(credentials, credentials.siteUrl),
     balanceCents: credentials.usage?.balanceCents ?? credentials.balanceCents,
     keyStatus: credentials.usage?.keyStatus ?? 'ACTIVE',
     frozenReason: credentials.usage?.frozenReason ?? null,
@@ -1183,6 +1213,46 @@ async function readDeviceState(): Promise<DeviceConnectionState> {
   if (transientDeviceState) return transientDeviceState
   const credentials = await readDeviceCredentials()
   return credentials ? publicDeviceState(credentials) : disconnectedDeviceState()
+}
+
+let nativeDeviceAccount: DeviceAccount | undefined
+function deviceAccount(): DeviceAccount {
+  return nativeDeviceAccount ??= new DeviceAccount(configuredDeviceSiteUrl() ?? 'https://ether-studio.top', app.getPath('userData'), {
+    encrypt: text => {
+      if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) throw new Error('系统安全存储不可用')
+      return safeStorage.encryptString(text)
+    },
+    decrypt: bytes => {
+      if (!safeStorage.isEncryptionAvailable() || (process.platform === 'linux' && safeStorage.getSelectedStorageBackend() === 'basic_text')) throw new Error('系统安全存储不可用')
+      return safeStorage.decryptString(bytes)
+    }
+  }, (url, options) => networkFetch(typeof url === 'string' || url instanceof URL ? url : url.url, options), async () => {
+    await readAccountProfile(true)
+    await updateDeviceState(null)
+  })
+}
+
+async function readAccountProfile(force = false): Promise<AccountProfile | null> {
+  const credentials = await readDeviceCredentials()
+  if (!credentials) return null
+  const account = deviceAccount()
+  const api = account.api
+  let profile: AccountProfile | null = null
+  let failed = false
+  try { profile = await account.profile(force) }
+  catch { failed = true; profile = api.profile ? { ...api.profile, avatarFrameUrl: null, helperExpiresAt: null } : null }
+  const current = await readDeviceCredentials()
+  if (credentials ? !sameDeviceCredentials(current, credentials) : current !== null) return null
+  const matched = profile && (!credentials || credentials.siteUrl === api.origin && credentials.username === profile.username)
+  if (credentials && (matched || failed)) await deviceStateWrites.run(async () => {
+    const latest = await readDeviceCredentials()
+    if (sameDeviceCredentials(latest, credentials)) {
+      const appearance = matched ? accountAppearance(profile!, credentials.siteUrl) : { avatarFrameUrl: null, helperExpiresAt: null }
+      if (Object.entries(appearance).some(([key, value]) => latest![key as keyof AccountAppearance] !== value)) await writeDeviceCredentialsUnlocked({ ...latest!, ...appearance })
+    }
+  })
+  if (matched) return profile
+  return credentials ? { username: credentials.username, ...accountAppearance(credentials, credentials.siteUrl), ...(failed ? { avatarFrameUrl: null, helperExpiresAt: null } : {}) } : null
 }
 
 function emitDeviceState(state: DeviceConnectionState): void {
@@ -1236,7 +1306,7 @@ function startDevicePolling(siteUrl: string, code: string, expiresIn: number, co
     while (Date.now() < deadline && !controller.signal.aborted) {
       try {
         await waitForDevicePoll(retryDelays[Math.min(retryIndex, retryDelays.length - 1)], controller.signal)
-        const result = await pollDeviceCode(siteUrl, code, controller.signal, fetch, Boolean(customApi))
+        const result = await pollDeviceCode(siteUrl, code, controller.signal, networkFetch, Boolean(customApi))
         if (result.status === 'pending') {
           retryIndex = 0
           continue
@@ -1256,6 +1326,7 @@ function startDevicePolling(siteUrl: string, code: string, expiresIn: number, co
             baseUrl: customApi?.baseUrl ?? ('baseUrl' in result ? result.baseUrl : ''),
             apiKey: customApi?.apiKey ?? ('apiKey' in result ? result.apiKey : ''),
             username: result.username,
+            ...accountAppearance(result, siteUrl),
             balanceCents: 'balanceCents' in result ? result.balanceCents : '0',
             connectedAt: new Date().toISOString(),
             ...(customApi ? { provider: 'custom' as const, providerId: customApi.providerId, model: customApi.model, localImageApi: customApi.imageApi } : {})
@@ -1279,6 +1350,7 @@ function startDevicePolling(siteUrl: string, code: string, expiresIn: number, co
         // place. Recreate it after the new credential is durably stored.
         const remoteWasEnabled = remoteClient?.getState().enabled === true || await readRemoteEnabled()
         await stopRemoteClient()
+        void deviceAccount().connect(os.hostname(), url => shell.openExternal(url), credentials.username).catch(() => undefined)
         if (remoteWasEnabled && !customApi) void startRemoteClientIfPossible().catch((error) => console.warn('[remote] unable to restart after credential sync', error))
         return
       } catch (error) {
@@ -1370,18 +1442,19 @@ async function disconnectDeviceLocally(): Promise<DeviceConnectionState> {
   deviceAuthorizationController?.abort()
   deviceAuthorizationController = null
   await stopRemoteClient()
+  await deviceAccount().disconnect()
   await deviceStateWrites.run(() => fs.rm(deviceCredentialsFile(), { force: true }))
   const revision = quotaConfiguration.begin()
   quotaConfiguration.finish(revision)
   return updateDeviceState(disconnectedDeviceState('已从本机移除接入凭证'))
 }
 
-async function refreshDeviceUsage(): Promise<DeviceConnectionState> {
+async function refreshDeviceUsage(force = false): Promise<DeviceConnectionState> {
   const credentials = await readDeviceCredentials()
   if (!credentials) return updateDeviceState(disconnectedDeviceState('请先连接 ModMind 账号'))
   if (credentials.provider === 'custom') return updateDeviceState(publicDeviceState(credentials))
   const checkedAt = credentials.usage ? Date.parse(credentials.usage.checkedAt) : Number.NaN
-  if (credentials.usage && Number.isFinite(checkedAt) && Date.now() - checkedAt < QUOTA_USAGE_MAX_AGE_MS) {
+  if (!force && credentials.usage && Number.isFinite(checkedAt) && Date.now() - checkedAt < QUOTA_USAGE_MAX_AGE_MS) {
     return updateDeviceState(publicDeviceState(credentials))
   }
   try {
@@ -1812,6 +1885,19 @@ const APP_SETTING_KEYS: readonly AppSettingKey[] = [
 
 /** Shared write path for the remote controller and the MCP app-setting tool. */
 async function applyAppSettingWrite(input: Record<string, unknown>): Promise<AgentSettings> {
+  if (input.key === 'codexConnection') {
+    const value = input.value as Record<string, unknown> | null
+    if (!value || typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(key => !['action', 'id', 'profile', 'baseUrl'].includes(key))) throw new Error('连接操作参数无效')
+    if (value.action === 'test') {
+      if (typeof value.id !== 'string' || typeof value.baseUrl !== 'string') throw new Error('测试连接需要已保存的连接 id 和地址')
+      return Object.assign(publicAgentSettings(await readSettings()), { connectionTest: await testCodexProfileConnection({ id: value.id, baseUrl: value.baseUrl }) })
+    }
+    if (value.action !== 'list' && value.action !== 'save' && value.action !== 'activate' && value.action !== 'delete') throw new Error('不支持的连接操作')
+    const profile = value.profile as CodexProfileInput | undefined
+    if (profile && (Object.keys(profile).some(key => !['id', 'name', 'mode', 'baseUrl', 'model', 'reasoningEffort', 'reasoningEffortOptions', 'modelContextWindows', 'modelAutoCompactTokenLimits'].includes(key)))) throw new Error('工作台连接工具不接收密钥或内部字段，请在设置页保存 API Key')
+    await manageCodexProfiles({ action: value.action, id: typeof value.id === 'string' ? value.id : undefined, profile })
+    return publicAgentSettings(await readSettings())
+  }
   const key = String(input.key ?? '') as AppSettingKey
   const value = input.value
   if (!APP_SETTING_KEYS.includes(key)) throw new Error(`不支持的应用设置键：${key || '(空)'}`)
@@ -1914,7 +2000,9 @@ async function saveBeginnerAiPreferences(value: BeginnerAiPreferences): Promise<
     && Object.entries(previousEfforts).every(([id, efforts]) => efforts.join(',') === nextEfforts[id]?.join(','))
   if (previous.model === preferences.model && previous.reasoningLevel === preferences.reasoningLevel && previous.fastMode === preferences.fastMode && sameWindows && sameCompactLimits && sameEfforts) return preferences
   const credentials = await readDeviceCredentials()
-  validateCodexAutoCompactTokenLimit(model, { baseUrl: credentials ? openAiV1BaseUrl(credentials.baseUrl) : undefined, contextWindow }, compactLimit)
+  for (const [id, limit] of Object.entries(preferences.modelAutoCompactTokenLimits ?? {})) {
+    validateCodexAutoCompactTokenLimit(id, { baseUrl: credentials ? openAiV1BaseUrl(credentials.baseUrl) : undefined, contextWindow: preferences.modelContextWindows?.[id] }, limit)
+  }
   if (preferences.reasoningLevel !== 'auto') {
     reasoningSelectionEffort(preferences.reasoningLevel, undefined, selectedReasoningEfforts(model, preferences.reasoningEffortOptions))
   }
@@ -1937,6 +2025,7 @@ async function saveBeginnerAiPreferences(value: BeginnerAiPreferences): Promise<
       await writeStoredBeginnerAiPreferences(updateQuotaModelPreferences(store, preferences, credentials ? deviceProfileKey(credentials) : undefined))
     })
   } finally { quotaConfiguration.finish(revision) }
+  for (const run of activeAiRuns.values()) if (run.backend === 'quota') run.liveSelection?.update(preferences)
   return preferences
 }
 
@@ -2040,7 +2129,7 @@ async function configuredCodexServerConfig(configuration: ExternalAgentConfigura
   await refreshConfiguredReasoning('codex', configuration)
   const reasoningCapabilities = modelReasoningFor(baseUrl, apiKey, model)
   const efforts = selectedReasoningEfforts(model, configuration.reasoningEffortOptions)
-  return { apiKey, baseUrl, model, reasoningEffort: reasoningSelectionEffort(configuration.reasoningEffort ?? 'auto', reasoningCapabilities, efforts), reasoningCapabilities: codexReasoningCapabilities(reasoningCapabilities, efforts), contextWindow: normalizeModelContextWindows(configuration.modelContextWindows)?.[model], autoCompactTokenLimit: normalizeModelAutoCompactTokenLimits(configuration.modelAutoCompactTokenLimits)?.[model], allowLongerContext: (await readSettings()).allowLongerContext === true }
+  return { apiKey, baseUrl, model, reasoningEffort: reasoningSelectionEffort(configuration.reasoningEffort ?? 'auto', reasoningCapabilities, efforts), reasoningCapabilities: codexReasoningCapabilities(reasoningCapabilities, efforts), contextWindow: normalizeModelContextWindows(configuration.modelContextWindows)?.[model], declaredContextWindow: normalizeDeclaredModelContextWindows(configuration.declaredModelContextWindows)?.[model], declaredMaxOutputTokens: normalizeDeclaredModelContextWindows(configuration.declaredModelContextOutputTokens)?.[model], declaredMaxInputTokens: normalizeDeclaredModelContextWindows(configuration.declaredModelContextInputTokens)?.[model], autoCompactTokenLimit: normalizeModelAutoCompactTokenLimits(configuration.modelAutoCompactTokenLimits)?.[model], allowLongerContext: (await readSettings()).allowLongerContext === true }
 }
 
 async function modelImageCapabilityOperation(backend: AgentSettings['codingBackend'], model: unknown, verify = false): Promise<import('../shared/types').ModelImageVerification> {
@@ -2108,7 +2197,7 @@ async function prepareManagedCodex(
       await previousPreparation
       try {
         users.controller.signal.throwIfAborted()
-        const contextBudget = resolveModelContextBudget(serverConfig.model, { baseUrl: serverConfig.baseUrl, contextWindow: serverConfig.contextWindow })
+        const contextBudget = resolveModelContextBudget(serverConfig.model, { baseUrl: serverConfig.baseUrl, contextWindow: serverConfig.contextWindow, declaredContextWindow: serverConfig.declaredContextWindow, declaredMaxOutputTokens: serverConfig.declaredMaxOutputTokens, declaredMaxInputTokens: serverConfig.declaredMaxInputTokens })
         if (contextBudget.source === 'inferred') diagnosticJournal.record({
           subsystem: 'ai', operation: 'model-context-budget', phase: 'inferred',
           message: `上下文预算参考 ${contextBudget.inferredFrom}`,
@@ -2505,6 +2594,7 @@ function createDetachedWindow(target: DetachedWindowTarget, rawTitle: string): B
   if (process.platform !== 'darwin') window.setMenuBarVisibility(false)
   installEditContextMenu(window)
   detachedWindows.set(target, window)
+  recoverRenderer(window)
   window.on('ready-to-show', () => window.show())
   window.on('unresponsive', () => {
     diagnosticJournal.record({ subsystem: 'renderer', operation: 'detached-window', phase: 'unresponsive', level: 'error', message: `Detached window became unresponsive: ${target}`, data: { target } })
@@ -2545,8 +2635,28 @@ function isDetachedWindow(window: BrowserWindow | null | undefined): boolean {
   return Boolean(window && [...detachedWindows.values()].includes(window))
 }
 
+function recoverRenderer(window: BrowserWindow): void {
+  installRendererRecovery(window, {
+    shouldRecover: () => !quitRequested && !allowWindowClose,
+    confirmRetry: async reason => {
+      const result = await dialog.showMessageBox(window, {
+        type: 'error', title: 'ModMind 界面恢复',
+        message: reason === 'oom' ? '界面因内存不足再次停止，是否重新载入？' : '界面再次停止，是否重新载入？',
+        detail: '已保存的项目文件和对话记录会重新读取。可先关闭其他占用内存的程序，再重试。',
+        buttons: ['重新载入', '稍后处理'], defaultId: 0, cancelId: 1, noLink: true
+      })
+      return result.response === 0
+    },
+    report: (phase, reason, error) => diagnosticJournal.recordCritical({
+      subsystem: 'renderer', operation: 'recovery', phase, level: phase === 'error' ? 'error' : 'warning',
+      message: `Renderer recovery: ${phase}`, data: { reason, webContentsId: window.webContents.id, memory: process.memoryUsage(), freeSystemMemory: os.freemem() }, ...(error ? { error } : {})
+    })
+  })
+}
+
 function createWindow(): void {
   const iconPath = applicationIconPath()
+  const offscreenQa = !app.isPackaged && process.env.MODMIND_UI_QA_OFFSCREEN === '1'
   mainWindow = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -2557,6 +2667,7 @@ function createWindow(): void {
     backgroundColor: '#f5f5f7',
     icon: iconPath,
     webPreferences: {
+      offscreen: offscreenQa,
       preload: path.join(__dirname, '../preload/index.js'),
       sandbox: true,
       contextIsolation: true,
@@ -2565,10 +2676,11 @@ function createWindow(): void {
   })
   if (process.platform !== 'darwin') mainWindow.setMenuBarVisibility(false)
   installEditContextMenu(mainWindow)
+  recoverRenderer(mainWindow)
   // Electron uses the window icon on Windows; macOS takes the bundle icon.
   if (process.platform === 'win32') mainWindow.setIcon(nativeImage.createFromPath(iconPath))
 
-  mainWindow.on('ready-to-show', () => mainWindow?.show())
+  mainWindow.on('ready-to-show', () => { if (!offscreenQa) mainWindow?.show() })
   mainWindow.on('unresponsive', () => {
     diagnosticJournal.record({ subsystem: 'renderer', operation: 'window', phase: 'unresponsive', level: 'error', message: 'Main window became unresponsive' })
   })
@@ -2625,7 +2737,18 @@ function createWindow(): void {
     getProject: () => currentProject,
     getJavaPath: (project, major) => project ? aiProjectContext.run(project, () => requireMinecraftRuntime().ensureJavaRuntime(undefined, major)) : requireMinecraftRuntime().ensureJavaRuntime(undefined, major),
     cacheDirectory: path.join(app.getPath('userData'), 'server-cores'),
+    runtimeCacheDirectory: path.join(app.getPath('userData'), 'server-scenario-runtimes'),
     buildPlugin: (project, signal) => aiProjectContext.run(project, () => buildProjectWithLock(signal)),
+    prepareModClient: (project, destination, signal) => aiProjectContext.run(project, () => withMinecraftResourceLock(async () => {
+      const artifact = await buildProjectWithLock(signal)
+      const runtime = requireMinecraftRuntime()
+      await runtime.ensureManagedLoaderApi(project, signal)
+      await copyNativeTestInstance(runtime.instanceRoot(project), destination)
+      const staged = path.join(destination, 'mods', projectArtifactName(project))
+      await fs.mkdir(path.dirname(staged), { recursive: true })
+      await fs.copyFile(artifact.path, staged)
+      return staged
+    }, signal)),
     onState: (state) => {
       mainWindow?.webContents.send('local-server:state', state)
       localTestService?.serverChanged(state)
@@ -2664,7 +2787,7 @@ function createWindow(): void {
     background: new BackgroundMinecraftTestService({
       currentProject: () => currentProject,
       build: (project, signal) => aiProjectContext.run(project, () => buildProjectWithLock(signal)),
-      launch: operation => withMinecraftResourceLock(operation),
+      withResources: (operation, signal) => withMinecraftResourceLock(operation, signal),
       server: () => localServerManager!,
       createRuntime: (project, directory, vanilla) => new MinecraftRuntimeManager({
         getProject: () => project, instanceDirectory: directory, vanillaClient: vanilla,
@@ -2701,9 +2824,16 @@ function createWindow(): void {
     userDataDir: app.getPath('userData'),
     projectRoot: () => currentProject?.path ?? null,
     getHostedLease: createHostedImageLease,
+    getHostedImageProvider: async () => {
+      const signal = AbortSignal.timeout(20_000)
+      const { credentials, routingToken } = await hostedImageAuthorization(signal)
+      const provider = await queryDeviceImageProvider(credentials.siteUrl, routingToken, signal, undefined, [credentials.apiKey])
+      if (!sameDeviceCredentials(await readDeviceCredentials(), credentials)) throw new Error('账号已切换，请刷新生图配置')
+      return provider
+    },
     getSyncedImageApi: async () => {
       const credentials = await readDeviceCredentials()
-      return { customMode: credentials?.provider === 'custom', imageApi: credentials?.provider === 'custom' ? credentials.localImageApi ?? null : null }
+      return { accountIdentity: imageAccountIdentity(credentials), customMode: credentials?.provider === 'custom', imageApi: credentials?.provider === 'custom' ? credentials.localImageApi ?? null : null }
     }
   })
   mainWindow.on('closed', () => {
@@ -2973,6 +3103,13 @@ function buildProjectWithLock(signal?: AbortSignal): Promise<MinecraftManagedMod
   }, signal)
 }
 
+function syncCurrentModpack(project = requireProject()): ReturnType<MinecraftRuntimeManager['syncModpack']> {
+  return withMinecraftResourceLock(() => {
+    if (!currentProject || !sameProjectPath(project.path, currentProject.path)) throw new Error('项目已切换，请在当前整合包重新同步')
+    return aiProjectContext.run(project, () => requireMinecraftRuntime().syncModpack())
+  })
+}
+
 function syncCurrentKubeJsServerScripts(): ReturnType<MinecraftRuntimeManager['syncKubeJsServerScripts']> {
   const project = requireProject()
   if (project.kind !== 'modpack') throw new Error('KubeJS 脚本同步仅适用于当前整合包项目')
@@ -3060,16 +3197,22 @@ function generateStudioImage(input: ImageGenerationRequest | Record<string, unkn
   return runDiagnosticOperation('image-studio', 'generate', 'Image generation', () => requireImageStudio().generate(input, source, signal), { source })
 }
 
-async function createHostedImageLease(request?: ImageGenerationRequest, signal?: AbortSignal): Promise<{ baseUrl: string; apiKey: string; jobId: string; reservedCredits: number }> {
-  signal?.throwIfAborted()
+async function hostedImageAuthorization(signal: AbortSignal) {
   const credentials = await readDeviceCredentials()
   if (!credentials) throw new Error('请先连接 ModMind 账号，或在专业设置中保存图片 API Key')
-  if (credentials.provider === 'custom') throw new Error('自定义 API 模式下请配置图片 API，无法使用 ModMind 额度图像服务')
-  const { baseUrl, apiKey } = await requestDeviceImageLease(credentials, signal ? AbortSignal.any([signal, AbortSignal.timeout(20_000)]) : AbortSignal.timeout(20_000))
+  if (credentials.provider === 'custom') throw new Error('自定义 API 模式下请配置图片 API')
+  const routingToken = await imageRoutingToken(credentials, signal)
   if (!sameDeviceCredentials(await readDeviceCredentials(), credentials)) throw new Error('账号已切换，请重新运行图像任务')
-  const jobId = randomUUID()
-  const reservedCredits = request ? Math.max(1, request.count) : 0
-  return { baseUrl, apiKey, jobId, reservedCredits }
+  return { credentials, routingToken }
+}
+
+async function createHostedImageLease(request?: ImageGenerationRequest, signal?: AbortSignal, expectedOwner?: string): Promise<DeviceImageLease & { jobId: string; reservedCredits: number }> {
+  const deadline = AbortSignal.any([AbortSignal.timeout(20_000), ...(signal ? [signal] : [])])
+  const { credentials, routingToken } = await hostedImageAuthorization(deadline)
+  if (expectedOwner !== undefined && imageAccountIdentity(credentials) !== expectedOwner) throw new Error('账号已切换，请重新运行图像任务')
+  const lease = await requestDeviceImageLease({ ...credentials, routingToken }, deadline)
+  if (!sameDeviceCredentials(await readDeviceCredentials(), credentials)) throw new Error('账号已切换，请重新运行图像任务')
+  return { ...lease, jobId: randomUUID(), reservedCredits: request ? Math.max(1, request.count) : 0 }
 }
 
 async function writeProjectTemplate(project: ProjectInfo, includeStarter = true): Promise<void> {
@@ -3330,7 +3473,11 @@ async function performExternalModpackAdoption(context: ExternalModpackAdoptionCo
   if (!imported) throw new Error('整合包来源已变更，请重新选择')
 
   downloadActivities.update(activityId, { detail: '正在重新解析 Minecraft 与 Loader 兼容信息' })
-  const compatibility = await requireLoaderCatalog().resolve(context.loader, context.minecraftVersion)
+  const localVersion = (imported.loader === context.loader && imported.minecraftVersion === context.minecraftVersion ? imported.loaderVersion : undefined)
+    ?? uniqueLocalLoaderVersion(await findLocalLoaderProfiles(imported.root, context.minecraftVersion, context.loader), context.loader, context.minecraftVersion)
+  const compatibility = localVersion
+    ? { loaderVersion: localVersion, javaVersion: javaVersionForMinecraft(context.minecraftVersion), apiVersion: undefined, qslVersion: undefined }
+    : await requireLoaderCatalog().resolve(context.loader, context.minecraftVersion)
   const project: ProjectInfo = {
     kind: 'modpack',
     name: context.name,
@@ -3339,9 +3486,7 @@ async function performExternalModpackAdoption(context: ExternalModpackAdoptionCo
     minecraftVersion: context.minecraftVersion,
     namespace: context.namespace,
     createdAt: new Date().toISOString(),
-    loaderVersion: imported.loader === context.loader && imported.minecraftVersion === context.minecraftVersion
-      ? imported.loaderVersion ?? compatibility.loaderVersion
-      : compatibility.loaderVersion,
+    loaderVersion: compatibility.loaderVersion,
     apiVersion: compatibility.apiVersion,
     qslVersion: compatibility.qslVersion,
     javaVersion: compatibility.javaVersion,
@@ -3357,6 +3502,7 @@ async function performExternalModpackAdoption(context: ExternalModpackAdoptionCo
       createdTemporaryDestination = true
     }
     const materialized = await materializeExternalModpack(imported, context.projectPath, {
+      downloadCacheDirectory: path.join(app.getPath('userData'), 'pack-download-cache', 'imports'),
       curseForge: { resolve: curseForgePackResolver(curseForgeProviderKey, path.join(app.getPath('userData'), 'pack-metadata-cache')), cacheDirectory: path.join(app.getPath('userData'), 'pack-download-cache') },
       trackDownloadActivities: false,
       onProgress: (progress) => downloadActivities.update(activityId, { detail: modpackAdoptionProgressDetail(progress) })
@@ -3371,6 +3517,11 @@ async function performExternalModpackAdoption(context: ExternalModpackAdoptionCo
       ...(materialized.unresolvedDependencyCount ? { unresolvedDependencies: materialized.unresolvedDependencyCount } : {})
     })
     await auditImportedPackArtifacts(project)
+    if (imported.layout === 'instance') {
+      await rememberLocalMinecraftSource(app.getPath('userData'), project.path, imported.root).catch(error => {
+        diagnosticJournal.record({ subsystem: 'minecraft-download', operation: 'local-runtime-source', phase: 'failed', level: 'warning', message: 'Unable to remember the selected Minecraft runtime source', error })
+      })
+    }
   } catch (error) {
     if (context.isTemporaryImport && createdTemporaryDestination) {
       await fs.rm(context.projectPath, { recursive: true, force: true }).catch(() => undefined)
@@ -3708,6 +3859,14 @@ async function writeAgentSettingsAtomically(stored: Record<string, unknown>): Pr
   await writeSettingsFile(settingsFile(), stored)
 }
 
+/** Stable id for the profile seeded from a pre-multi-slot `externalAgents.codex`. */
+const LEGACY_CODEX_PROFILE_ID = 'legacy-codex'
+/** Keep recovery scoped to the failed run. Never rewrite saved connection settings on failure. */
+async function adaptContextWindowAfterOverflow(error: unknown, _model: string | undefined): Promise<unknown> {
+  if (!(error instanceof ExternalAgentContextWindowError)) return error
+  return Object.assign(error, { message: error.message + '。请缩短输入，或新建会话后继续；如需修改窗口，请在设置 → AI 模型中核对失败模型的上下文窗口。当前设置和项目修改已保留。' })
+}
+
 async function saveAgentSettings(input: AgentSettingsPatch | ((current: AgentSettings) => AgentSettings), validatePreferences = true): Promise<AgentSettings> {
   let resolveWrite!: (settings: AgentSettings) => void
   let rejectWrite!: (error: unknown) => void
@@ -3720,7 +3879,7 @@ async function saveAgentSettings(input: AgentSettingsPatch | ((current: AgentSet
   const current = await readSettings(true)
   const value = typeof input === 'function' ? input(current) : mergeAgentSettingsPatch(current, input)
   const kinds = ['codex'] as const
-  const normalized: AgentSettings = {
+  let normalized: AgentSettings = {
     ...value,
     allowLongerContext: value.allowLongerContext === true,
     codingBackend: ['quota', ...kinds].includes(value.codingBackend) ? value.codingBackend : 'quota',
@@ -3735,32 +3894,53 @@ async function saveAgentSettings(input: AgentSettingsPatch | ((current: AgentSet
     closeBehavior: value.closeBehavior === 'tray' || value.closeBehavior === 'quit' ? value.closeBehavior : 'ask',
     notificationsEnabled: value.notificationsEnabled !== false
   }
-  let existingAgentKeys: Partial<Record<ExternalAgentKind, string>> = {}
+  let existingAgentKeys: Record<string, string> = {}
   let existingAgentEntries: AgentSettings['externalAgents'] = {}
   try {
-    const existing = JSON.parse(await fs.readFile(settingsFile(), 'utf8')) as { externalAgents?: AgentSettings['externalAgents']; encryptedKey?: string; externalAgentProvider?: ExternalAgentKind; encryptedAgentKeys?: Partial<Record<ExternalAgentKind, string>> }
+    const existing = JSON.parse(await fs.readFile(settingsFile(), 'utf8')) as { externalAgents?: AgentSettings['externalAgents']; encryptedKey?: string; externalAgentProvider?: ExternalAgentKind; encryptedAgentKeys?: Record<string, string>; codexProfiles?: CodexProfile[] }
     existingAgentEntries = existing.externalAgents ?? {}
     existingAgentKeys = existing.encryptedAgentKeys ?? {}
     if (existing.encryptedKey && existing.externalAgentProvider && !existingAgentKeys[existing.externalAgentProvider]) {
       existingAgentKeys[existing.externalAgentProvider] = existing.encryptedKey
     }
+    // Seed the legacy slot only before migration. The mirror belongs to the
+    // active profile and must never fill a cleared or inactive profile key.
+    if (!Array.isArray(existing.codexProfiles) && current.activeCodexProfileId === LEGACY_CODEX_PROFILE_ID && existingAgentKeys.codex) {
+      existingAgentKeys[`codex:${LEGACY_CODEX_PROFILE_ID}`] ??= existingAgentKeys.codex
+    }
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw new Error('原配置当前无法读取，已保留原文件；请重试保存', { cause: error })
   }
   const agentEntries: NonNullable<AgentSettings['externalAgents']> = {}
-  const encryptedAgentKeys: Partial<Record<ExternalAgentKind, string>> = {}
+  const encryptedAgentKeys = { ...existingAgentKeys }
+  if (Array.isArray(normalized.codexProfiles)) normalized = synchronizeCodexProfiles(normalized, current, encryptedAgentKeys, safeStorage)
   for (const kind of kinds) {
-    const entry = normalized.externalAgents?.[kind]
+    let entry = normalized.externalAgents?.[kind]
     if (!entry) continue
+    const previousConnection = current.externalAgents?.[kind]
+    const connectionChanged = entry.mode !== previousConnection?.mode || entry.baseUrl !== previousConnection?.baseUrl && !sameApiBaseUrl(entry.baseUrl, previousConnection?.baseUrl)
+      || Boolean(entry.clearApiKey && previousConnection?.apiKey) || Boolean(entry.apiKey && entry.apiKey !== previousConnection?.apiKey)
+    if (connectionChanged && normalized.activeCodexProfileId === current.activeCodexProfileId) {
+      entry = { ...entry, declaredModelContextWindows: undefined, declaredModelContextInputTokens: undefined, declaredModelContextOutputTokens: undefined }
+      if (normalized.activeCodexProfileId) normalized.codexProfiles = normalized.codexProfiles?.map(profile => profile.id === normalized.activeCodexProfileId ? { ...profile, declaredModelContextWindows: undefined, declaredModelContextInputTokens: undefined, declaredModelContextOutputTokens: undefined } : profile)
+    }
+    const profileChanged = normalized.activeCodexProfileId !== current.activeCodexProfileId
+    entry = { ...entry, connectionRevision: (previousConnection?.connectionRevision ?? 0) + (connectionChanged || profileChanged ? 1 : 0) }
     if (kind === 'codex' && validatePreferences) {
       const existing = existingAgentEntries[kind]
       const model = entry.model?.trim() ?? ''
       const contextFields = (configuration?: ExternalAgentConfiguration) => JSON.stringify([
-        configuration?.model, configuration?.modelContextWindows, configuration?.modelAutoCompactTokenLimits
+        configuration?.baseUrl, configuration?.model, normalizeModelContextWindows(configuration?.modelContextWindows), normalizeModelAutoCompactTokenLimits(configuration?.modelAutoCompactTokenLimits), normalizeDeclaredModelContextWindows(configuration?.declaredModelContextWindows), normalizeDeclaredModelContextWindows(configuration?.declaredModelContextInputTokens), normalizeDeclaredModelContextWindows(configuration?.declaredModelContextOutputTokens)
       ])
       const existingContext = { ...existing, modelContextWindows: normalizeModelContextWindows(existing?.modelContextWindows), modelAutoCompactTokenLimits: normalizeModelAutoCompactTokenLimits(existing?.modelAutoCompactTokenLimits) }
       if (contextFields(entry) !== contextFields(existingContext)) {
-        validateCodexAutoCompactTokenLimit(model, { baseUrl: entry.baseUrl, contextWindow: entry.modelContextWindows?.[model] }, entry.modelAutoCompactTokenLimits?.[model])
+        // Every stored threshold must hold for its own model, not only the selected one:
+        // an invalid pair on another model would otherwise surface mid-run after switching.
+        // The advertised window is part of the same options the runtime resolves, so leaving it
+        // out here would let a limit pass now and be rejected on the next run (or reject a valid one).
+        for (const [id, limit] of Object.entries(entry.modelAutoCompactTokenLimits ?? {})) {
+          validateCodexAutoCompactTokenLimit(id, { baseUrl: entry.baseUrl, contextWindow: entry.modelContextWindows?.[id], declaredContextWindow: entry.declaredModelContextWindows?.[id], declaredMaxOutputTokens: entry.declaredModelContextOutputTokens?.[id], declaredMaxInputTokens: entry.declaredModelContextInputTokens?.[id] }, limit)
+        }
       }
       const existingOptions = normalizeReasoningEffortOptions(existing?.reasoningEffortOptions)
       const existingEffort = isReasoningEffort(existing?.reasoningEffort) && selectedReasoningEfforts(existing?.model ?? '', existingOptions).includes(existing.reasoningEffort) ? existing.reasoningEffort : undefined
@@ -3769,9 +3949,9 @@ async function saveAgentSettings(input: AgentSettingsPatch | ((current: AgentSet
       }
     }
     if (!entry.clearApiKey && entry.apiKey && !safeStorage.isEncryptionAvailable()) throw new Error('系统加密存储不可用，无法保存 API Key')
-    agentEntries[kind] = {...entry, modelContextWindows: normalizeModelContextWindows(entry.modelContextWindows), modelAutoCompactTokenLimits: normalizeModelAutoCompactTokenLimits(entry.modelAutoCompactTokenLimits), reasoningEffortOptions: kind === 'codex' ? normalizeReasoningEffortOptions(entry.reasoningEffortOptions) : undefined, mode: entry.mode === 'hosted' ? 'hosted' : 'local', apiKey: undefined, clearApiKey: undefined, hasStoredKey: undefined}
+    agentEntries[kind] = {...entry, modelContextWindows: normalizeModelContextWindows(entry.modelContextWindows), declaredModelContextWindows: normalizeDeclaredModelContextWindows(entry.declaredModelContextWindows), declaredModelContextOutputTokens: normalizeDeclaredModelContextWindows(entry.declaredModelContextOutputTokens), declaredModelContextInputTokens: normalizeDeclaredModelContextWindows(entry.declaredModelContextInputTokens), modelAutoCompactTokenLimits: normalizeModelAutoCompactTokenLimits(entry.modelAutoCompactTokenLimits), reasoningEffortOptions: kind === 'codex' ? normalizeReasoningEffortOptions(entry.reasoningEffortOptions) : undefined, mode: entry.mode === 'hosted' ? 'hosted' : 'local', apiKey: undefined, clearApiKey: undefined, hasStoredKey: undefined}
     if (!entry.clearApiKey && entry.apiKey && safeStorage.isEncryptionAvailable()) encryptedAgentKeys[kind] = safeStorage.encryptString(entry.apiKey).toString('base64')
-    else if (!entry.clearApiKey && existingAgentKeys[kind]) encryptedAgentKeys[kind] = existingAgentKeys[kind]
+    else if (entry.clearApiKey) delete encryptedAgentKeys[kind]
   }
   const stored: Record<string, unknown> = { ...normalized, externalAgents: agentEntries }
   delete stored.encryptedAgentKeys
@@ -3780,6 +3960,16 @@ async function saveAgentSettings(input: AgentSettingsPatch | ((current: AgentSet
       await writeAgentSettingsAtomically(stored)
       void pruneSavedBackgroundMedia(app.getPath('userData')).catch(error => console.warn('背景素材清理失败', error))
       const savedSettings = await readSettings(true)
+      if (JSON.stringify(current.externalAgents?.codex) !== JSON.stringify(savedSettings.externalAgents?.codex)) {
+        const configured = savedSettings.externalAgents?.codex
+        const previous = current.externalAgents?.codex
+        const changesSelection = (['model', 'reasoningEffort', 'mode', 'baseUrl', 'apiKey', 'executable'] as const).some(key => configured?.[key] !== previous?.[key])
+        const selection = configured?.model ? { model: configured.model, reasoningLevel: configured.reasoningEffort ?? 'auto' as const } : undefined
+        for (const run of activeAiRuns.values()) if (run.backend === 'codex') {
+          if (changesSelection) run.liveSelection?.update(selection)
+          run.liveSelection?.refresh()
+        }
+      }
       const appearance = normalizeAppearance(savedSettings)
       for (const window of BrowserWindow.getAllWindows()) {
         if (!window.isDestroyed()) window.webContents.send('settings:appearance', appearance)
@@ -3813,169 +4003,177 @@ async function exportDiagnosticLogs(pageSnapshots: DiagnosticPageSnapshot[] = []
   diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'export', phase: 'start', message: 'Exporting diagnostic archive' })
   await diagnosticJournal.flush()
   const exportedAt = new Date().toISOString()
-  const collector = new DiagnosticArchiveCollector()
-  // Reserve archive space for core evidence before verbose project and AI logs.
-  for (const name of ['diagnostic-session.json', 'diagnostic-critical.jsonl', 'diagnostic-critical.previous.jsonl', 'diagnostic-events.jsonl', 'diagnostic-events.previous.jsonl']) {
-    await collector.addFile(path.join(app.getPath('logs'), name), `app-logs/${name}`)
-  }
-  collector.addJson('diagnostic-operations-pending.json', diagnosticIpcOperations.snapshot())
-  collector.addJson('support-request.json', { ...options, attachmentIds: undefined, exportedAt, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })
-  collector.addJson('plugins/diagnostics.json', pluginDiagnosticSnapshot())
-  collector.addJson('downloads/state.json', downloadActivities.snapshot())
-  collector.addJson('app-runtime/update-state.json', appUpdateService?.snapshot() ?? null)
-  await diagnosticAttachments.collect(collector, owner, options.attachmentIds ?? [])
-  await collector.addDirectory(path.join(app.getPath('logs'), 'diagnostic-history'), 'incident-history', { maxEntries: 40 })
+  const entryCount = await collectDiagnosticArchive(result.filePath, async collector => {
+    const primaryLogs = new Set([
+      'diagnostic-session.json', 'diagnostic-critical.jsonl', 'diagnostic-critical.previous.jsonl',
+      'diagnostic-events.jsonl', 'diagnostic-events.previous.jsonl', 'ai-attempt-audit.jsonl',
+      'ai-attempt-audit.previous.jsonl', 'ai-output-events.jsonl', 'ai-output-events.previous.jsonl'
+    ])
+    for (const name of primaryLogs) {
+      await collector.addFile(path.join(app.getPath('logs'), name), `app-logs/${name}`)
+    }
+    await collector.addJson('diagnostic-operations-pending.json', diagnosticIpcOperations.snapshot())
+    await collector.addJson('support-request.json', { ...options, attachmentIds: undefined, exportedAt, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone })
+    await collector.addJson('plugins/diagnostics.json', pluginDiagnosticSnapshot())
+    await collector.addJson('downloads/state.json', downloadActivities.snapshot())
+    await collector.addJson('app-runtime/update-state.json', appUpdateService?.snapshot() ?? null)
+    await diagnosticAttachments.collect(collector, owner, options.attachmentIds ?? [])
+    await collector.addDirectory(path.join(app.getPath('logs'), 'diagnostic-history'), 'incident-history', { maxEntries: 40 })
 
-  const project = exportProject
-  const runtimeState = minecraftRuntime?.getState()
-  const userData = app.getPath('userData')
-  await collectDiagnosticEvidence(collector, { projectPath: project?.path, userData, dataDirectory: project ? projectDataDirectory(project) : undefined, includeProjectFiles: options.includeProjectFiles })
-  if (diagnosticSession?.previous.outcome === 'unconfirmed-exit') collector.addJson('native-crashes/os-events.json', await osCrashEvidence(process.execPath))
-  collector.addJson('native-crashes/index.json', await summarizeDiagnosticDirectory(app.getPath('crashDumps'), 1000))
-  if (options.includeCrashDumps) await collector.addDirectory(app.getPath('crashDumps'), 'native-crashes/dumps', { include: file => /\.dmp$/i.test(file), maxEntries: 100, maxBinaryBytes: 128 * 1024 * 1024 })
-  if (options.includeScreenshot && mainWindow && !mainWindow.isDestroyed()) {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const screenshot = await Promise.race([mainWindow.webContents.capturePage(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000) })]).finally(() => clearTimeout(timer))
-    if (screenshot) collector.addBuffer('pages/current-window.png', screenshot.toPNG())
-    else collector.addJson('pages/screenshot-status.json', { status: 'timeout', message: 'The unresponsive renderer did not provide a screenshot in 5 seconds.' })
-  }
-  await collectBuildDiagnostics(collector, { projectPath: project?.path, dataRoot: project ? path.join(project.path, projectDataDirectory(project)) : undefined, gradleUserHome: path.join(userData, 'gradle-runtime', 'cache') }).catch(error => {
-    diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'build-evidence', phase: 'error', level: 'warning', message: 'Unable to collect build evidence', error })
-  })
-  const appSettings = await readSettings().catch((error) => {
-    diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'settings-summary', phase: 'error', level: 'warning', message: 'Unable to read settings for diagnostics', error })
-    return null
-  })
-  const imageSettings = await requireImageStudio().getSettings().catch(() => null)
-  const disk = await fs.statfs(userData).catch(() => null)
-  const summary = {
-    exportedAt,
-    appVersion: app.getVersion(),
-    nativeTools: await nativeToolDiagnostics(userData, app.isPackaged, process.execPath),
-    sourceFingerprint: MODMIND_SOURCE_FINGERPRINT,
-    platform: process.platform,
-    arch: process.arch,
-    osRelease: os.release(),
-    osVersion: os.version(),
-    locale: app.getLocale(),
-    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-    versions: { electron: process.versions.electron, node: process.versions.node, chrome: process.versions.chrome },
-    process: { pid: process.pid, uptimeSeconds: Math.round(process.uptime()), memoryUsage: process.memoryUsage(), totalMemory: os.totalmem(), freeMemory: os.freemem() },
-    disk: disk ? { blockSize: disk.bsize, blocks: disk.blocks, freeBlocks: disk.bfree, availableBlocks: disk.bavail, freeBytes: Number(disk.bavail) * Number(disk.bsize) } : null,
-    network: {
-      httpProxyConfigured: Boolean(process.env.HTTP_PROXY || process.env.http_proxy),
-      httpsProxyConfigured: Boolean(process.env.HTTPS_PROXY || process.env.https_proxy),
-      noProxyConfigured: Boolean(process.env.NO_PROXY || process.env.no_proxy)
-    },
-    settingsState: diagnosticValue(appSettings),
-    settings: appSettings ? {
-      codingBackend: appSettings.codingBackend,
-      gradleDownloadSource: appSettings.gradleDownloadSource,
-      preferLocalGradle: appSettings.preferLocalGradle,
-      externalAgents: Object.fromEntries(Object.entries(appSettings.externalAgents ?? {}).map(([kind, value]) => [kind, value ? { configured: true, model: value.model, executableConfigured: Boolean(value.executable), baseUrl: diagnosticValue(value.baseUrl, 'baseUrl'), executable: value.executable, hasApiKey: Boolean(value.apiKey || value.hasStoredKey) } : { configured: false }])),
-      imageService: imageSettings ? { baseUrl: imageSettings.baseUrl, model: imageSettings.model, hasApiKey: imageSettings.hasStoredKey } : null
-    } : null,
-    diagnosticJournal: diagnosticJournal.status(),
-    previousSession: diagnosticSession?.previous,
-    project: project ? {
-      kind: project.kind ?? 'mod',
-      name: project.name,
-      loader: project.loader,
-      loaderVersion: project.loaderVersion,
-      minecraftVersion: project.minecraftVersion,
-      namespace: project.namespace
-    } : null,
-    runtime: runtimeState ? {
-      stage: runtimeState.stage,
-      message: runtimeState.message,
-      minecraftVersion: runtimeState.minecraftVersion,
-      loader: runtimeState.loader,
-      loaderVersion: runtimeState.loaderVersion,
-      installed: runtimeState.installed,
-      running: runtimeState.running,
-      instanceDirectory: runtimeState.instancePath ? path.basename(runtimeState.instancePath) : undefined,
-      javaExecutable: runtimeState.javaPath ? path.basename(runtimeState.javaPath) : undefined,
-      lastCrash: runtimeState.lastCrash
-    } : null,
-    localServer: localServerManager?.getState() ?? null,
-    remote: remoteClient?.getState() ?? null
-  }
-  collector.addJson('diagnostic-summary.json', summary)
-  collector.addJson('diagnostic-events-memory.json', diagnosticJournal.snapshot())
-  const pageManifest: Array<{ view: string; title: string; url: string; capturedAt: string; archiveName: string }> = []
-  const pageNames = new Set<string>()
-  const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character] ?? character)
-  for (const page of pageSnapshots.slice(0, 64)) {
-    if (!page || typeof page !== 'object' || typeof page.view !== 'string' || typeof page.html !== 'string') continue
-    const view = page.view.trim().replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 80)
-    if (!view || pageNames.has(view)) continue
-    const html = redactDiagnosticText(page.html).slice(0, 8 * 1024 * 1024)
-    if (!html.trim()) continue
-    const archiveName = `pages/${view}.html`
-    pageNames.add(view)
-    pageManifest.push({ view, title: typeof page.title === 'string' ? page.title.slice(0, 200) : '', url: typeof page.url === 'string' ? page.url.slice(0, 2_000) : '', capturedAt: typeof page.capturedAt === 'string' ? page.capturedAt : '', archiveName })
-    collector.addBuffer(archiveName, Buffer.from(html, 'utf8'), true)
-    if (page.state) collector.addJson(`pages/${view}.state.json`, page.state)
-  }
-  if (pageManifest.length) {
-    collector.addBuffer('pages/index.html', Buffer.from(`<!doctype html><meta charset="utf-8"><title>ModMind page snapshots</title><h1>ModMind page snapshots</h1><ul>${pageManifest.map((page) => `<li><a href="${escapeHtml(page.archiveName.slice('pages/'.length))}">${escapeHtml(page.view)}</a> <small>${escapeHtml(page.title)}</small></li>`).join('')}</ul>`, 'utf8'), true)
-    collector.addJson('pages/manifest.json', pageManifest)
-  }
-  if (project) {
-    const dataRoot = path.join(project.path, projectDataDirectory(project))
-    const runDirectories = ['run', 'run-server', 'run-gametest'].map((name) => path.join(project.path, name))
+    const project = exportProject
+    const runtimeState = minecraftRuntime?.getState()
+    const userData = app.getPath('userData')
+    await collectDiagnosticEvidence(collector, { projectPath: project?.path, userData, dataDirectory: project ? projectDataDirectory(project) : undefined, includeProjectFiles: options.includeProjectFiles })
+    if (diagnosticSession?.previous.outcome === 'unconfirmed-exit') await collector.addJson('native-crashes/os-events.json', await osCrashEvidence(process.execPath))
+    await collector.addJson('native-crashes/index.json', await summarizeDiagnosticDirectory(app.getPath('crashDumps'), 1000))
+    if (options.includeCrashDumps) await collector.addDirectory(app.getPath('crashDumps'), 'native-crashes/dumps', { include: file => /\.dmp$/i.test(file), maxEntries: 100, maxBinaryBytes: 128 * 1024 * 1024 })
+    if (options.includeScreenshot && mainWindow && !mainWindow.isDestroyed()) {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const screenshot = await Promise.race([mainWindow.webContents.capturePage(), new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 5000) })]).finally(() => clearTimeout(timer))
+      if (screenshot) await collector.addBuffer('pages/current-window.png', screenshot.toPNG())
+      else await collector.addJson('pages/screenshot-status.json', { status: 'timeout', message: 'The unresponsive renderer did not provide a screenshot in 5 seconds.' })
+    }
+    await collectBuildDiagnostics(collector, { projectPath: project?.path, dataRoot: project ? path.join(project.path, projectDataDirectory(project)) : undefined, gradleUserHome: path.join(userData, 'gradle-runtime', 'cache') }).catch(error => {
+      diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'build-evidence', phase: 'error', level: 'warning', message: 'Unable to collect build evidence', error })
+    })
+    const appSettings = await readSettings().catch((error) => {
+      diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'settings-summary', phase: 'error', level: 'warning', message: 'Unable to read settings for diagnostics', error })
+      return null
+    })
+    const imageSettings = await requireImageStudio().getSettings().catch(() => null)
+    const disk = await fs.statfs(userData).catch(() => null)
+    const summary = {
+      exportedAt,
+      appVersion: app.getVersion(),
+      nativeTools: await nativeToolDiagnostics(userData, app.isPackaged, process.execPath),
+      sourceFingerprint: MODMIND_SOURCE_FINGERPRINT,
+      platform: process.platform,
+      arch: process.arch,
+      osRelease: os.release(),
+      osVersion: os.version(),
+      locale: app.getLocale(),
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      versions: { electron: process.versions.electron, node: process.versions.node, chrome: process.versions.chrome },
+      process: { pid: process.pid, uptimeSeconds: Math.round(process.uptime()), memoryUsage: process.memoryUsage(), totalMemory: os.totalmem(), freeMemory: os.freemem() },
+      disk: disk ? { blockSize: disk.bsize, blocks: disk.blocks, freeBlocks: disk.bfree, availableBlocks: disk.bavail, freeBytes: Number(disk.bavail) * Number(disk.bsize) } : null,
+      network: {
+        httpProxyConfigured: Boolean(process.env.HTTP_PROXY || process.env.http_proxy),
+        httpsProxyConfigured: Boolean(process.env.HTTPS_PROXY || process.env.https_proxy),
+        noProxyConfigured: Boolean(process.env.NO_PROXY || process.env.no_proxy)
+      },
+      settingsState: diagnosticValue(appSettings),
+      settings: appSettings ? {
+        codingBackend: appSettings.codingBackend,
+        gradleDownloadSource: appSettings.gradleDownloadSource,
+        preferLocalGradle: appSettings.preferLocalGradle,
+        externalAgents: Object.fromEntries(Object.entries(appSettings.externalAgents ?? {}).map(([kind, value]) => [kind, value ? { configured: true, model: value.model, executableConfigured: Boolean(value.executable), baseUrl: diagnosticValue(value.baseUrl, 'baseUrl'), executable: value.executable, hasApiKey: Boolean(value.apiKey || value.hasStoredKey) } : { configured: false }])),
+        imageService: imageSettings ? { baseUrl: imageSettings.baseUrl, model: imageSettings.model, hasApiKey: imageSettings.hasStoredKey } : null
+      } : null,
+      diagnosticJournal: diagnosticJournal.status(),
+      previousSession: diagnosticSession?.previous,
+      project: project ? {
+        kind: project.kind ?? 'mod',
+        name: project.name,
+        loader: project.loader,
+        loaderVersion: project.loaderVersion,
+        minecraftVersion: project.minecraftVersion,
+        namespace: project.namespace
+      } : null,
+      runtime: runtimeState ? {
+        stage: runtimeState.stage,
+        message: runtimeState.message,
+        minecraftVersion: runtimeState.minecraftVersion,
+        loader: runtimeState.loader,
+        loaderVersion: runtimeState.loaderVersion,
+        installed: runtimeState.installed,
+        running: runtimeState.running,
+        instanceDirectory: runtimeState.instancePath ? path.basename(runtimeState.instancePath) : undefined,
+        javaExecutable: runtimeState.javaPath ? path.basename(runtimeState.javaPath) : undefined,
+        lastCrash: runtimeState.lastCrash
+      } : null,
+      localServer: localServerManager?.getState() ?? null,
+      remote: remoteClient?.getState() ?? null
+    }
+    await collector.addJson('diagnostic-summary.json', summary)
+    await collector.addJson('diagnostic-events-memory.json', diagnosticJournal.snapshot())
+    const pageManifest: Array<{ view: string; title: string; url: string; capturedAt: string; archiveName: string }> = []
+    const pageNames = new Set<string>()
+    const escapeHtml = (value: string): string => value.replace(/[&<>"']/g, (character) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[character] ?? character)
+    async function* exportPages(): AsyncGenerator<DiagnosticPageSnapshot> {
+      yield* pageSnapshots
+      yield* diagnosticPages.read(owner, exportProject?.path ?? '')
+    }
+    for await (const page of exportPages()) {
+      if (!page || typeof page !== 'object' || typeof page.view !== 'string' || typeof page.html !== 'string') continue
+      const view = page.view.trim().replace(/[^a-z0-9_-]+/gi, '-').replace(/^-+|-+$/g, '')
+      if (!view || pageNames.has(view)) continue
+      const html = redactDiagnosticText(page.html)
+      if (!html.trim()) continue
+      const archiveName = `pages/${view}.html`
+      pageNames.add(view)
+      pageManifest.push({ view, title: typeof page.title === 'string' ? page.title : '', url: typeof page.url === 'string' ? page.url : '', capturedAt: typeof page.capturedAt === 'string' ? page.capturedAt : '', archiveName })
+      await collector.addBuffer(archiveName, Buffer.from(html, 'utf8'), false, true)
+      if (page.state) await collector.addJson(`pages/${view}.state.json`, page.state, true)
+    }
+    if (pageManifest.length) {
+      await collector.addBuffer('pages/index.html', Buffer.from(`<!doctype html><meta charset="utf-8"><title>ModMind page snapshots</title><h1>ModMind page snapshots</h1><ul>${pageManifest.map((page) => `<li><a href="${escapeHtml(page.archiveName.slice('pages/'.length))}">${escapeHtml(page.view)}</a> <small>${escapeHtml(page.title)}</small></li>`).join('')}</ul>`, 'utf8'), true, true)
+      await collector.addJson('pages/manifest.json', pageManifest, true)
+    }
+    if (project) {
+      const dataRoot = path.join(project.path, projectDataDirectory(project))
+      const runDirectories = ['run', 'run-server', 'run-gametest'].map((name) => path.join(project.path, name))
 
-    for (const runDirectory of runDirectories) {
-      await collector.addDirectory(path.join(runDirectory, 'crash-reports'), `project/${path.basename(runDirectory)}/crash-reports`)
-      await collector.addDirectory(path.join(runDirectory, 'logs'), `project/${path.basename(runDirectory)}/logs`)
-      await collector.addFile(path.join(runDirectory, 'launcher-console.log'), `project/${path.basename(runDirectory)}/launcher-console.log`)
+      for (const runDirectory of runDirectories) {
+        await collector.addDirectory(path.join(runDirectory, 'crash-reports'), `project/${path.basename(runDirectory)}/crash-reports`)
+        await collector.addDirectory(path.join(runDirectory, 'logs'), `project/${path.basename(runDirectory)}/logs`)
+        await collector.addFile(path.join(runDirectory, 'launcher-console.log'), `project/${path.basename(runDirectory)}/launcher-console.log`)
+      }
+      await collector.addDirectory(path.join(dataRoot, 'minecraft', 'crash-reports'), 'project/minecraft/crash-reports')
+      await collector.addDirectory(path.join(dataRoot, 'minecraft', 'logs'), 'project/minecraft/logs')
+      await collector.addFile(path.join(dataRoot, 'minecraft', 'launcher-console.log'), 'project/minecraft/launcher-console.log')
+      await collector.addFile(path.join(dataRoot, 'minecraft', 'runtime.json'), 'project/minecraft/runtime.json')
+      await collector.addDirectory(path.join(dataRoot, 'builds'), 'project/builds')
+      await collector.addDirectory(path.join(project.path, 'logs'), 'project/logs')
+      await collector.addDirectory(path.join(project.path, 'crash-reports'), 'project/crash-reports')
+      for (const directory of ['game', 'server-join']) {
+        await collector.addDirectory(path.join(dataRoot, 'headlessmc', directory, 'logs'), `project/headlessmc/${directory}/logs`)
+        await collector.addDirectory(path.join(dataRoot, 'headlessmc', directory, 'crash-reports'), `project/headlessmc/${directory}/crash-reports`)
+      }
+      await collector.addDirectory(path.join(dataRoot, 'headlessmc', 'logs'), 'project/headlessmc/service-logs')
+      for (const directory of ['server-pack', 'server-scenario', 'test-server-pack']) {
+        const root = path.join(dataRoot, directory)
+        await collector.addDirectory(path.join(root, 'logs'), `project/${directory}/logs`)
+        await collector.addDirectory(path.join(root, 'crash-reports'), `project/${directory}/crash-reports`)
+        await collector.addFile(path.join(root, 'installer.log'), `project/${directory}/installer.log`)
+        await collector.addFile(path.join(root, 'modmind.server.json'), `project/${directory}/modmind.server.json`)
+      }
+      for (const [source, archiveName] of [
+        [path.join(project.path, projectManifest(project)), `project/context/${projectManifest(project)}`],
+        [path.join(project.path, 'modmind.pack.json'), 'project/context/modmind.pack.json'],
+        [path.join(project.path, 'modmind.modpack.lock.json'), 'project/context/modmind.modpack.lock.json'],
+        [path.join(project.path, 'modrinth.index.json'), 'project/context/modrinth.index.json'],
+        [path.join(project.path, 'manifest.json'), 'project/context/curseforge-manifest.json'],
+        [path.join(project.path, 'gradle.properties'), 'project/context/gradle.properties'],
+        [path.join(project.path, 'gradle', 'wrapper', 'gradle-wrapper.properties'), 'project/context/gradle-wrapper.properties'],
+        [path.join(project.path, 'settings.gradle'), 'project/context/settings.gradle'],
+        [path.join(project.path, 'settings.gradle.kts'), 'project/context/settings.gradle.kts'],
+        [path.join(project.path, 'build.gradle'), 'project/context/build.gradle'],
+        [path.join(project.path, 'build.gradle.kts'), 'project/context/build.gradle.kts'],
+        [path.join(dataRoot, 'active-ai-task.json'), 'project/ai/active-ai-task.json'],
+        [path.join(project.path, 'docs', 'last-ai-response.txt'), 'project/ai/last-ai-response.txt'],
+        [path.join(project.path, 'docs', 'last-ai-change.json'), 'project/ai/last-ai-change.json'],
+        [path.join(project.path, 'docs', 'ai-tasks.md'), 'project/ai/ai-tasks.md'],
+        [path.join(dataRoot, 'external-agents', 'session-codex.json'), 'project/ai/session-codex.json'],
+        [path.join(dataRoot, 'external-agents', 'agent-context.md'), 'project/ai/agent-context.md']
+      ] as const) await collector.addFile(source, archiveName)
     }
-    await collector.addDirectory(path.join(dataRoot, 'minecraft', 'crash-reports'), 'project/minecraft/crash-reports')
-    await collector.addDirectory(path.join(dataRoot, 'minecraft', 'logs'), 'project/minecraft/logs')
-    await collector.addFile(path.join(dataRoot, 'minecraft', 'launcher-console.log'), 'project/minecraft/launcher-console.log')
-    await collector.addFile(path.join(dataRoot, 'minecraft', 'runtime.json'), 'project/minecraft/runtime.json')
-    await collector.addDirectory(path.join(dataRoot, 'builds'), 'project/builds')
-    await collector.addDirectory(path.join(project.path, 'logs'), 'project/logs')
-    await collector.addDirectory(path.join(project.path, 'crash-reports'), 'project/crash-reports')
-    for (const directory of ['game', 'server-join']) {
-      await collector.addDirectory(path.join(dataRoot, 'headlessmc', directory, 'logs'), `project/headlessmc/${directory}/logs`)
-      await collector.addDirectory(path.join(dataRoot, 'headlessmc', directory, 'crash-reports'), `project/headlessmc/${directory}/crash-reports`)
-    }
-    await collector.addDirectory(path.join(dataRoot, 'headlessmc', 'logs'), 'project/headlessmc/service-logs')
-    for (const directory of ['server-pack', 'server-scenario', 'test-server-pack']) {
-      const root = path.join(dataRoot, directory)
-      await collector.addDirectory(path.join(root, 'logs'), `project/${directory}/logs`)
-      await collector.addDirectory(path.join(root, 'crash-reports'), `project/${directory}/crash-reports`)
-      await collector.addFile(path.join(root, 'installer.log'), `project/${directory}/installer.log`)
-      await collector.addFile(path.join(root, 'modmind.server.json'), `project/${directory}/modmind.server.json`)
-    }
-    for (const [source, archiveName] of [
-      [path.join(project.path, projectManifest(project)), `project/context/${projectManifest(project)}`],
-      [path.join(project.path, 'modmind.pack.json'), 'project/context/modmind.pack.json'],
-      [path.join(project.path, 'modmind.modpack.lock.json'), 'project/context/modmind.modpack.lock.json'],
-      [path.join(project.path, 'modrinth.index.json'), 'project/context/modrinth.index.json'],
-      [path.join(project.path, 'manifest.json'), 'project/context/curseforge-manifest.json'],
-      [path.join(project.path, 'gradle.properties'), 'project/context/gradle.properties'],
-      [path.join(project.path, 'gradle', 'wrapper', 'gradle-wrapper.properties'), 'project/context/gradle-wrapper.properties'],
-      [path.join(project.path, 'settings.gradle'), 'project/context/settings.gradle'],
-      [path.join(project.path, 'settings.gradle.kts'), 'project/context/settings.gradle.kts'],
-      [path.join(project.path, 'build.gradle'), 'project/context/build.gradle'],
-      [path.join(project.path, 'build.gradle.kts'), 'project/context/build.gradle.kts'],
-      [path.join(dataRoot, 'active-ai-task.json'), 'project/ai/active-ai-task.json'],
-      [path.join(project.path, 'docs', 'last-ai-response.txt'), 'project/ai/last-ai-response.txt'],
-      [path.join(project.path, 'docs', 'last-ai-change.json'), 'project/ai/last-ai-change.json'],
-      [path.join(project.path, 'docs', 'ai-tasks.md'), 'project/ai/ai-tasks.md'],
-      [path.join(dataRoot, 'external-agents', 'session-codex.json'), 'project/ai/session-codex.json'],
-      [path.join(dataRoot, 'external-agents', 'agent-context.md'), 'project/ai/agent-context.md']
-    ] as const) await collector.addFile(source, archiveName)
-  }
-  collector.addJson('app-runtime/minecraft-cache-summary.json', await summarizeDiagnosticDirectory(path.join(userData, 'minecraft-runtime')))
-  collector.addJson('app-runtime/server-pack-creator-summary.json', await summarizeDiagnosticDirectory(path.join(userData, 'server-pack-creator')))
-  await collector.addDirectory(path.join(userData, 'server-pack-creator'), 'app-runtime/server-pack-creator', { include: (relative) => /\.(?:log|json)$/i.test(relative) })
-  await collector.addDirectory(app.getPath('logs'), 'app-logs', { include: relative => !/^diagnostic-(?:session\.json|(?:critical|events)(?:\.previous)?\.jsonl)$/.test(relative) && !relative.startsWith('diagnostic-history/'), descend: relative => relative !== 'diagnostic-history' })
-  const entries = collector.finalize({ journal: diagnosticJournal.status() })
-  await writeDiagnosticArchive(result.filePath, entries)
-  diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'export', phase: 'success', message: `Diagnostic archive exported with ${entries.length} files`, data: { target: result.filePath, entries: entries.length } })
+    await collector.addJson('app-runtime/minecraft-cache-summary.json', await summarizeDiagnosticDirectory(path.join(userData, 'minecraft-runtime')))
+    await collector.addJson('app-runtime/server-pack-creator-summary.json', await summarizeDiagnosticDirectory(path.join(userData, 'server-pack-creator')))
+    await collector.addDirectory(path.join(userData, 'server-pack-creator'), 'app-runtime/server-pack-creator', { include: (relative) => /\.(?:log|json)$/i.test(relative) })
+    await collector.addDirectory(app.getPath('logs'), 'app-logs', { include: relative => !primaryLogs.has(relative) && !relative.startsWith('diagnostic-history/'), descend: relative => relative !== 'diagnostic-history' })
+    return { journal: diagnosticJournal.status() }
+  })
+  diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'export', phase: 'success', message: `Diagnostic archive exported with ${entryCount} files`, data: { target: result.filePath, entries: entryCount } })
   return result.filePath
   } catch (error) {
     diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'export', phase: 'error', message: 'Diagnostic archive export failed', error })
@@ -4160,7 +4358,7 @@ async function migrateLegacyUserData(): Promise<void> {
   }
 }
 
-async function readSettings(strict = false): Promise<AgentSettings> {
+async function readSettings(strict = false, snapshot?: string): Promise<AgentSettings> {
   const defaults: AgentSettings = {
     codingBackend: 'quota',
     allowLongerContext: false,
@@ -4177,7 +4375,7 @@ async function readSettings(strict = false): Promise<AgentSettings> {
   }
   let settings = defaults
   try {
-    const stored = JSON.parse(await fs.readFile(settingsFile(), 'utf8')) as Partial<AgentSettings> & {
+    const stored = JSON.parse(snapshot ?? await fs.readFile(settingsFile(), 'utf8')) as Partial<AgentSettings> & {
       encryptedKey?: string
       encryptedAgentKeys?: Partial<Record<ExternalAgentKind, string>>
       externalAgentProvider?: ExternalAgentKind
@@ -4209,6 +4407,10 @@ async function readSettings(strict = false): Promise<AgentSettings> {
         baseUrl: typeof entry.baseUrl === 'string' ? entry.baseUrl.slice(0, 4096) : undefined,
         model: typeof entry.model === 'string' ? entry.model.slice(0, 512) : undefined,
         modelContextWindows: normalizeModelContextWindows(entry.modelContextWindows),
+        declaredModelContextWindows: normalizeDeclaredModelContextWindows(entry.declaredModelContextWindows),
+        declaredModelContextOutputTokens: normalizeDeclaredModelContextWindows(entry.declaredModelContextOutputTokens),
+        declaredModelContextInputTokens: normalizeDeclaredModelContextWindows(entry.declaredModelContextInputTokens),
+        connectionRevision: Number.isSafeInteger(entry.connectionRevision) ? entry.connectionRevision : 0,
         modelAutoCompactTokenLimits: normalizeModelAutoCompactTokenLimits(entry.modelAutoCompactTokenLimits),
         reasoningEffortOptions: normalizeReasoningEffortOptions(entry.reasoningEffortOptions),
         reasoningEffort: isReasoningEffort(entry.reasoningEffort) && selectedReasoningEfforts(entry.model ?? '', normalizeReasoningEffortOptions(entry.reasoningEffortOptions)).includes(entry.reasoningEffort) ? entry.reasoningEffort : undefined,
@@ -4220,9 +4422,70 @@ async function readSettings(strict = false): Promise<AgentSettings> {
     if (!externalAgents.codex && (stored.codexExecutable || stored.externalAgentProvider === 'codex')) {
       externalAgents.codex = {executable: stored.codexExecutable, mode: 'hosted', baseUrl: stored.baseUrl, model: stored.model, reasoningEffort: storedReasoning as ExternalAgentConfiguration['reasoningEffort'], apiKey: stored.externalAgentProvider === 'codex' ? legacyApiKey : '', hasStoredKey: stored.externalAgentProvider === 'codex' && Boolean(stored.encryptedKey)}
     }
+    // Build the saved custom API profiles (multi-slot). Each profile keeps its own
+    // encrypted key under `codex:<id>`; the active one mirrors into `externalAgents.codex`.
+    const storedProfileKeys = (stored.encryptedAgentKeys ?? {}) as Record<string, string>
+    // A missing key means "never migrated"; an empty array means the user really has
+    // no connections left. Without that distinction a deleted last profile would come
+    // back on the next read.
+    const hasPersistedProfileList = Array.isArray(stored.codexProfiles)
+    const rawProfiles = hasPersistedProfileList ? stored.codexProfiles as unknown as Array<Record<string, unknown>> : []
+    const codexProfiles: CodexProfileSummary[] = rawProfiles
+      .filter((p): p is Record<string, unknown> => Boolean(p) && typeof p === 'object')
+      .map((p) => ({
+        id: typeof p.id === 'string' ? p.id : randomUUID(),
+        name: typeof p.name === 'string' ? p.name.slice(0, 256) : '未命名连接',
+        mode: p.mode === 'local' ? 'local' : 'hosted',
+        baseUrl: typeof p.baseUrl === 'string' ? p.baseUrl.slice(0, 4096) : '',
+        model: typeof p.model === 'string' ? p.model.slice(0, 512) : '',
+        reasoningEffortOptions: normalizeReasoningEffortOptions(p.reasoningEffortOptions),
+        modelContextWindows: normalizeModelContextWindows(p.modelContextWindows),
+        modelAutoCompactTokenLimits: normalizeModelAutoCompactTokenLimits(p.modelAutoCompactTokenLimits),
+        declaredModelContextWindows: normalizeDeclaredModelContextWindows(p.declaredModelContextWindows),
+        declaredModelContextInputTokens: normalizeDeclaredModelContextWindows(p.declaredModelContextInputTokens),
+        declaredModelContextOutputTokens: normalizeDeclaredModelContextWindows(p.declaredModelContextOutputTokens),
+        reasoningEffort: isReasoningEffort(p.reasoningEffort) ? p.reasoningEffort : undefined,
+        hasStoredKey: false
+      }))
+    let activeCodexProfileId: string | null = typeof stored.activeCodexProfileId === 'string' ? stored.activeCodexProfileId : null
+    // Legacy migration: this settings file has never carried a profile list, but a
+    // codex connection exists -> seed one. The id is stable so repeated reads keep
+    // pointing at the same profile before the first write persists it.
+    if (!hasPersistedProfileList && codexProfiles.length === 0 && externalAgents.codex?.mode === 'hosted') {
+      const legacyId = LEGACY_CODEX_PROFILE_ID
+      codexProfiles.push({
+        id: legacyId,
+        name: '默认连接',
+        mode: 'hosted',
+        baseUrl: externalAgents.codex.baseUrl ?? '',
+        model: externalAgents.codex.model ?? '',
+        reasoningEffortOptions: externalAgents.codex.reasoningEffortOptions,
+        reasoningEffort: externalAgents.codex.reasoningEffort,
+        declaredModelContextWindows: externalAgents.codex.declaredModelContextWindows,
+        declaredModelContextInputTokens: externalAgents.codex.declaredModelContextInputTokens,
+        declaredModelContextOutputTokens: externalAgents.codex.declaredModelContextOutputTokens,
+        modelContextWindows: externalAgents.codex.modelContextWindows,
+        modelAutoCompactTokenLimits: externalAgents.codex.modelAutoCompactTokenLimits,
+        hasStoredKey: false
+      })
+      if (storedProfileKeys.codex) storedProfileKeys[`codex:${legacyId}`] = storedProfileKeys.codex
+      activeCodexProfileId = legacyId
+    }
+    if (codexProfiles.length > 0) {
+      for (const p of codexProfiles) {
+        p.hasStoredKey = Boolean(storedProfileKeys[`codex:${p.id}`] ?? (p.id === activeCodexProfileId ? storedProfileKeys.codex : undefined))
+      }
+      if (!activeCodexProfileId || !codexProfiles.some((p) => p.id === activeCodexProfileId)) {
+        activeCodexProfileId = codexProfiles[0].id
+      }
+    } else {
+      activeCodexProfileId = null
+    }
     settings = {
       externalAgents,
       allowLongerContext: stored.allowLongerContext === true,
+      codexProfiles,
+      activeCodexProfileId,
       codexApprovalMode: normalizeAgentApprovalMode(stored.codexApprovalMode),
       codingBackend: ['quota', 'codex'].includes(String(stored.codingBackend))
         ? stored.codingBackend as AgentSettings['codingBackend']
@@ -4309,7 +4572,7 @@ async function configureExternalAgentConnection(kind: ExternalAgentKind, configu
   const targetBaseUrl = configuration?.mode === 'hosted' ? normalizeApiBaseUrl(configuration.baseUrl ?? '') : ''
   const sameConnection = sameApiBaseUrl(targetBaseUrl, existingConfiguration?.baseUrl)
   const native = configuration?.mode === 'hosted' && !configuration.apiKey?.trim() && !sameConnection ? await readLocalCodexConfig().catch(() => null) : null
-  const apiKey = configuration?.apiKey?.trim()
+  const apiKey = configuration?.clearApiKey ? '' : configuration?.apiKey?.trim()
     || (sameConnection ? existingConfiguration?.apiKey?.trim() : '')
     || (sameApiBaseUrl(targetBaseUrl, native?.baseUrl) ? await readLocalCodexApiKey().catch(() => '') : '')
   const nextConfiguration = {
@@ -4317,7 +4580,7 @@ async function configureExternalAgentConnection(kind: ExternalAgentKind, configu
     ...configuration,
     executable: configuration?.mode === 'hosted' ? undefined : configuration?.executable,
     apiKey: apiKey || '',
-    clearApiKey: !apiKey && !sameConnection
+    clearApiKey: configuration?.clearApiKey === true || !apiKey && !sameConnection
   }
   if (nextConfiguration.mode === 'hosted') {
     nextConfiguration.baseUrl = targetBaseUrl
@@ -4327,8 +4590,43 @@ async function configureExternalAgentConnection(kind: ExternalAgentKind, configu
     externalAgents: { [kind]: nextConfiguration }
   }
   // Persist first; availability, model discovery and CLI detection belong to refresh/run.
-  const saved = await saveAgentSettings(next, false)
+  const saved = await saveAgentSettings(next, true)
   return { kind, detail: '连接已保存到本地设置', settings: publicAgentSettings(saved) }
+}
+
+/** Only adopt metadata from the exact saved connection that started this scan. */
+async function adoptDeclaredContextWindow(models: AiModelInfo[], snapshot: ExternalAgentConfiguration): Promise<{ contextWindow?: number; warning?: string }> {
+  const id = snapshot.model?.trim()
+  if (!id) return {}
+  const advertised = models.find(entry => entry.id === id)
+  const declared = advertised?.declaredContextWindow
+  const output = advertised?.declaredMaxOutputTokens
+  const input = advertised?.declaredMaxInputTokens
+  const unchanged = snapshot.declaredModelContextWindows?.[id] === declared && snapshot.declaredModelContextOutputTokens?.[id] === output && snapshot.declaredModelContextInputTokens?.[id] === input
+  if (unchanged) return { contextWindow: declared }
+  let result: { contextWindow?: number; warning?: string } = {}
+  await saveAgentSettings(current => {
+    const codex = current.externalAgents?.codex
+    if (!codex || codex.mode !== snapshot.mode || codex.model !== snapshot.model || codex.connectionRevision !== snapshot.connectionRevision || codex.apiKey !== snapshot.apiKey || !sameApiBaseUrl(codex.baseUrl, snapshot.baseUrl)) return current
+    try {
+      validateCodexAutoCompactTokenLimit(id, { baseUrl: codex.baseUrl, contextWindow: codex.modelContextWindows?.[id], declaredContextWindow: declared, declaredMaxOutputTokens: output, declaredMaxInputTokens: input }, codex.modelAutoCompactTokenLimits?.[id])
+    } catch {
+      result = { warning: '服务声明的容量与已保存的压缩阈值冲突，请在上下文设置中调整阈值后刷新。原设置已保留。' }
+      return current
+    }
+    const set = (values: Record<string, number> | undefined, value: number | undefined): Record<string, number> | undefined => {
+      const next = { ...values }
+      if (value === undefined) delete next[id]; else next[id] = value
+      return Object.keys(next).length ? next : undefined
+    }
+    result = { contextWindow: declared }
+    return { ...current, externalAgents: { ...current.externalAgents, codex: { ...codex,
+      declaredModelContextWindows: set(codex.declaredModelContextWindows, declared),
+      declaredModelContextInputTokens: set(codex.declaredModelContextInputTokens, input),
+      declaredModelContextOutputTokens: set(codex.declaredModelContextOutputTokens, output)
+    } } }
+  })
+  return result
 }
 
 async function scanConfiguredCodex(): Promise<import('../shared/types').LocalCodexScan> {
@@ -4346,7 +4644,8 @@ async function scanConfiguredCodex(): Promise<import('../shared/types').LocalCod
     if (configured.mode === 'hosted') {
       if (!configured.apiKey?.trim()) throw new Error('无法读取已保存的 API Key，请重新填写并保存')
       const discovered = await discoverAvailableModels(configured.baseUrl ?? '', configured.apiKey, '无法读取当前服务的模型列表')
-      return { ...connection, status, baseUrl: discovered.baseUrl, models: discovered.models.map(model => model.id) }
+      const declared = await adoptDeclaredContextWindow(discovered.models, configured)
+      return { ...connection, contextWindow: connection.contextWindow ?? declared.contextWindow, modelsError: declared.warning, status, baseUrl: discovered.baseUrl, models: discovered.models.map(model => model.id), defaultModel: discovered.models.find(model => !model.nonChat && model.toolCalling !== false)?.id }
     }
     const models = await listAvailableAgentModels('codex', configured)
     return { ...connection, status, models: models.map(model => model.id) }
@@ -4410,19 +4709,26 @@ async function discoverAvailableModels(baseUrl: string, apiKey: string, errorMes
       endpoint.pathname = `${endpoint.pathname.replace(/\/$/, '')}/${suffix}`
       let response: Response
       try {
-        response = await networkFetch(endpoint.toString(), {
-          headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {},
-          signal: AbortSignal.timeout(20_000)
-        })
-      } catch { throw new Error(errorMessage) }
+        response = await networkFetch(endpoint.toString(), { headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {}, signal: AbortSignal.timeout(20_000) })
+      } catch (error) {
+        const failure = error as { name?: string; code?: string; cause?: { code?: string } } | null
+        const code = failure?.cause?.code ?? failure?.code ?? ''
+        const reason = failure?.name === 'TimeoutError' || /^(?:ETIMEDOUT|UND_ERR_(?:CONNECT|HEADERS|BODY)_TIMEOUT)$/.test(code)
+          ? '网络请求超时'
+          : /^(?:ENOTFOUND|EAI_AGAIN)$/.test(code) ? '无法解析供应商地址'
+          : /^(?:CERT_|ERR_TLS_|DEPTH_ZERO_SELF_SIGNED_CERT|UNABLE_TO_VERIFY_LEAF_SIGNATURE)/.test(code) ? '供应商证书校验失败'
+          : '网络连接失败'
+        throw Object.assign(new Error(`${errorMessage}（${reason}），请检查网络后重试`), { failureCode: code, failureKind: reason === '网络请求超时' ? 'timeout' : 'network' })
+      }
       if (!response.ok) {
         if (response.status === 404 || response.status === 405) continue
         // Authentication, quota and server failures are not missing route errors.
-        throw new Error(`${errorMessage}（HTTP ${response.status}）`)
+        throw Object.assign(new Error(`${errorMessage}（HTTP ${response.status}）`), { httpStatus: response.status })
       }
       let payload: unknown
       try { payload = await response.json() as unknown } catch { invalidPayload = true; continue }
-      const models = await modelImageCapabilities.enrich(modelReasoningCatalog.enrich(parseModelPayload(payload), candidate), candidate, apiKey)
+      const enriched = await modelImageCapabilities.enrich(modelReasoningCatalog.enrich(parseModelPayload(payload), candidate), candidate, apiKey)
+      const models = orderModelsForAgent(enriched)
       if (!models.length) { empty ??= { baseUrl: candidate, models }; continue }
       for (const keyBase of new Set([normalized, candidate])) {
         scannedModelCapabilities.set(quotaPreferenceKey(keyBase, apiKey), { checkedAt: Date.now(), models })
@@ -4431,11 +4737,70 @@ async function discoverAvailableModels(baseUrl: string, apiKey: string, errorMes
     }
   }
   if (empty) return empty
-  throw new Error(invalidPayload ? '模型服务返回了无效数据' : errorMessage)
+  throw Object.assign(new Error(invalidPayload ? `${errorMessage}（模型服务返回了无效数据）` : `${errorMessage}（模型列表接口不存在或不支持访问），请检查供应商 API 地址或重新同步连接`), { httpStatus: invalidPayload ? undefined : 404, failureKind: invalidPayload ? 'invalid-payload' : 'not-found' })
 }
 
 async function fetchAvailableModels(baseUrl: string, apiKey: string, errorMessage: string): Promise<AiModelInfo[]> {
   return (await discoverAvailableModels(baseUrl, apiKey, errorMessage)).models
+}
+
+/** Return diagnostics through the same discovery/transport path used by actual model scanning. */
+async function probeCodexConnection(baseUrl: string, apiKey: string): Promise<CodexConnectionTestResult> {
+  const started = Date.now()
+  try {
+    const result = await discoverAvailableModels(baseUrl, apiKey, '无法读取该地址的模型目录')
+    return { ok: true, baseUrl: result.baseUrl, models: result.models.filter(model => !model.nonChat && model.toolCalling !== false).map(model => model.id), latencyMs: Date.now() - started }
+  } catch (error) {
+    const failure = error as Error & { httpStatus?: number; failureCode?: string; failureKind?: CodexConnectionTestResult['failureKind'] }
+    const status = failure.httpStatus
+    return { ok: false, baseUrl, models: [], latencyMs: Date.now() - started, httpStatus: status, failureCode: failure.failureCode,
+      failureKind: failure.failureKind ?? (status === 401 ? 'unauthorized' : status === 403 ? 'forbidden' : status === 404 ? 'not-found' : status === 429 ? 'rate-limit' : status && status >= 500 ? 'server' : 'network'), error: failure.message }
+  }
+}
+
+async function manageCodexProfiles(input: { action: 'list' | 'save' | 'delete' | 'activate'; id?: string; profile?: CodexProfileInput }): Promise<CodexProfileSummary[]> {
+  if (!input || !['list', 'save', 'delete', 'activate'].includes(input.action)) throw new Error('不支持的连接操作')
+  if (input.action === 'list') return ((await readSettings()).codexProfiles ?? []) as CodexProfileSummary[]
+  if (input.action !== 'save' && (typeof input.id !== 'string' || !input.id)) throw new Error('缺少连接 id')
+  const profile = input.action === 'save' ? normalizeCodexProfile(input.profile!) : undefined
+  const saved = await saveAgentSettings(current => {
+    const profiles = (current.codexProfiles ?? []).slice()
+    if (input.action === 'save' && profile) {
+      const index = profiles.findIndex(entry => entry.id === profile.id)
+      const update: CodexProfileInput = { ...profile, apiKey: input.profile?.apiKey, clearApiKey: input.profile?.clearApiKey }
+      if (index < 0) profiles.push(update); else profiles[index] = update
+      return { ...current, codexProfiles: profiles, activeCodexProfileId: current.activeCodexProfileId ?? profile.id }
+    }
+    if (!profiles.some(entry => entry.id === input.id)) throw new Error('连接档案不存在')
+    if (input.action === 'delete') {
+      const remaining = profiles.filter(entry => entry.id !== input.id)
+      return { ...current, codexProfiles: remaining, activeCodexProfileId: current.activeCodexProfileId === input.id ? remaining[0]?.id ?? null : current.activeCodexProfileId }
+    }
+    const active = profiles.find(entry => entry.id === input.id)!
+    return { ...current, codingBackend: 'codex', activeCodexProfileId: active.id, externalAgents: { ...current.externalAgents, codex: { ...codexProfileConfiguration(active), apiKey: '', clearApiKey: false } } }
+  })
+  return (saved.codexProfiles ?? []) as CodexProfileSummary[]
+}
+
+async function testCodexProfileConnection(input: { baseUrl: string; apiKey?: string; id?: string }): Promise<CodexConnectionTestResult> {
+  if (!input || typeof input.baseUrl !== 'string' || input.apiKey !== undefined && typeof input.apiKey !== 'string') throw new Error('连接参数无效')
+  const baseUrl = normalizeApiBaseUrl(input.baseUrl)
+  let apiKey = input.apiKey?.trim() ?? ''
+  if (!apiKey && input.id) {
+    // Read the address and its key from the same atomic settings snapshot.
+    const snapshot = await fs.readFile(settingsFile(), 'utf8')
+    const settings = await readSettings(true, snapshot)
+    const profile = settings.codexProfiles?.find(entry => entry.id === input.id)
+    if (!profile || !sameApiBaseUrl(baseUrl, profile.baseUrl)) return { ok: false, baseUrl, models: [], latencyMs: 0, failureKind: 'credential-required', error: '地址已改变，请为新地址填写 API Key 后再测试' }
+    const stored = JSON.parse(snapshot) as { encryptedAgentKeys?: Record<string, string> }
+    const encrypted = stored.encryptedAgentKeys?.['codex:' + profile.id]
+    if (encrypted && safeStorage.isEncryptionAvailable()) apiKey = safeStorage.decryptString(Buffer.from(encrypted, 'base64'))
+    else if (!encrypted && settings.activeCodexProfileId === profile.id && sameApiBaseUrl(baseUrl, settings.externalAgents?.codex?.baseUrl)) {
+      apiKey = settings.externalAgents?.codex?.apiKey ?? ''
+    }
+  }
+  if (!apiKey) throw new Error('请填写 API Key 后再测试连接')
+  return probeCodexConnection(baseUrl, apiKey)
 }
 
 function normalizeCodingPath(value: string, _allowBuildScriptChanges = true, _allowWrapperConfiguration = true, project: ProjectInfo = requireProject()): string {
@@ -4858,8 +5223,7 @@ let aiOutputLogWrite = Promise.resolve()
 function writeAiAttemptAudit(audit: ExternalAgentAttemptAudit, sessionId?: string, projectPath?: string): void {
   const payload = { time: new Date().toISOString(), ...(sessionId ? { sessionId } : {}), ...(projectPath ? { projectPath } : {}), ...audit }
   aiOutputLogWrite = aiOutputLogWrite.then(async () => {
-    await fs.mkdir(app.getPath('logs'), { recursive: true })
-    await fs.appendFile(path.join(app.getPath('logs'), 'ai-attempt-audit.jsonl'), `${redactDiagnosticText(JSON.stringify(payload))}\n`, 'utf8')
+    await appendDiagnosticJsonl(path.join(app.getPath('logs'), 'ai-attempt-audit.jsonl'), `${redactDiagnosticText(JSON.stringify(payload))}\n`)
   }).catch((error) => {
     diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'ai-audit-write', phase: 'error', message: 'Unable to persist AI attempt audit', error })
   })
@@ -4884,7 +5248,8 @@ function sendAiOutput(
   if (options?.inspirationArtifact) payload.inspirationArtifact = options.inspirationArtifact
   if (options?.activity) payload.activity = options.activity
   if (options?.reasoning) payload.reasoning = options.reasoning
-  if (kind !== 'delta') {
+  const streaming = kind === 'delta' || kind === 'reasoning' && options?.reasoning?.phase === 'delta'
+  if (!streaming) {
     if (notice) payload.notice = notice
     diagnosticJournal.record({
       subsystem: 'ai',
@@ -4895,11 +5260,10 @@ function sendAiOutput(
       data: { kind, sessionId, runId, itemId: options?.itemId, streamId: options?.streamId, projectPath, contentLength: content.length, contentLog: 'ai-output-events.jsonl', ...(kind === 'error' || kind === 'warning' ? { originalContent: content } : {}) }
     })
   }
-  if (kind !== 'delta') {
+  if (!streaming) {
     const logPayload = { ...payload, content: safeContent.slice(-64_000) }
     aiOutputLogWrite = aiOutputLogWrite.then(async () => {
-      await fs.mkdir(app.getPath('logs'), { recursive: true })
-      await fs.appendFile(path.join(app.getPath('logs'), 'ai-output-events.jsonl'), `${redactDiagnosticText(JSON.stringify(logPayload))}\n`, 'utf8')
+      await appendDiagnosticJsonl(path.join(app.getPath('logs'), 'ai-output-events.jsonl'), `${redactDiagnosticText(JSON.stringify(logPayload))}\n`)
     }).catch((error) => {
       diagnosticJournal.record({ subsystem: 'diagnostics', operation: 'ai-output-write', phase: 'error', message: 'Unable to persist AI output log', error })
     })
@@ -4929,6 +5293,7 @@ interface AgentTodoItem {
 const MAX_READ_ONLY_AI_TASKS_PER_PROJECT = 4
 
 interface ActiveAiRun {
+  liveSelection?: LiveAiSelection
   inspirationFeatures?: import('../shared/inspirationFeatures').InspirationFeatures
   id: string
   senderId: number
@@ -5017,6 +5382,8 @@ function registerAiRun(run: ActiveAiRun): void {
   if (run.surface === 'inspiration' && run.sessionScope && projectRuns.some((item) => item.surface === 'inspiration' && item.sessionScope === run.sessionScope)) {
     throw new Error('该灵感对话已有处理中的任务，请先等待当前回答完成')
   }
+  run.liveSelection = new LiveAiSelection()
+  if (run.backend === 'quota') run.liveSelection.refresh(quotaConfiguration.current().ready)
   activeAiRuns.set(run.id, run)
   recentAiRunRoutes.set(run.id, run)
 }
@@ -5024,12 +5391,14 @@ function registerAiRun(run: ActiveAiRun): void {
 async function withAiRun<T>(run: ActiveAiRun, controller: AbortController, operation: () => Promise<T>): Promise<T> {
   if (quitRequested) throw new Error('应用正在退出，不能开始新任务')
   registerAiRun(run)
+  const unsubscribeConfiguration = run.backend === 'quota' ? quotaConfiguration.subscribe(revision => run.liveSelection!.refresh(revision.ready)) : () => undefined
   aiAbortControllers.set(run.id, controller)
   try {
     const project = await readProjectInfo(run.projectPath)
     if (!project) throw new Error('AI 任务所属项目不存在或已不再有效')
     return await aiProjectContext.run(project, operation)
   } finally {
+    unsubscribeConfiguration()
     aiAbortControllers.delete(run.id)
     aiCancelRequests.delete(run.id)
     activeAiRuns.delete(run.id)
@@ -5965,6 +6334,24 @@ async function applyModpackMigrationForAgent(project: ProjectInfo, input: Record
   return result
 }
 
+function itemToolsForProject(project: ProjectInfo, signal: AbortSignal, editedItems?: Set<string>): Pick<ExternalAgentBridgeHandlers, 'itemsManage' | 'itemsQuery'> {
+  if (!isJavaLoader(project.loader) || project.kind === 'modpack' || project.kind === 'server-plugin') return {}
+  const check = () => {
+    signal.throwIfAborted()
+    if (!currentProject || !sameProjectPath(project.path, currentProject.path)) throw new Error('项目已切换，请重新打开物品编辑器')
+  }
+  return {
+    itemsQuery: async input => { check(); return queryProjectItems(project, input, () => listVanillaItems(project.minecraftVersion, undefined, app.getPath('userData'))) },
+    itemsManage: async input => {
+      check()
+      const result = await manageProjectItem(project, input)
+      editedItems?.delete(result.editedId)
+      if (input.operation !== 'remove') editedItems?.add(result.editedId)
+      return result
+    }
+  }
+}
+
 async function createPublicMcpBridgeHandlers(project: ProjectInfo, signal: AbortSignal): Promise<ExternalAgentBridgeHandlers> {
   const moduleTasks = new ModpackModuleTasks(signal, async (input, childSignal) => runModpackModuleWorkbench(project, input, (await readSettings()).codingBackend, childSignal))
   const testOwnerSignal = signal
@@ -5997,6 +6384,7 @@ async function createPublicMcpBridgeHandlers(project: ProjectInfo, signal: Abort
     modpackDelegateModule: async input => moduleTasks.start(input),
     modpackModuleTask: input => moduleTasks.read(input),
     projectInfo: { ...project, integrationDirectory: path.join(project.path, project.toolDataDirectory ?? '.modmind', 'external-agents'), ...(addonContext ? { addonRelationships: addonContext } : {}) },
+    ...itemToolsForProject(project, signal),
     resourcePackOperation: input => resourcePackAgentOperation(project, input),
     soundRead: soundMcp.read,
     soundCreate: soundMcp.create,
@@ -6132,16 +6520,18 @@ async function createPublicMcpBridgeHandlers(project: ProjectInfo, signal: Abort
     javaHomeScan: () => scanConfiguredJavaHomes(),
     javaHomeProbe: (home) => probeJavaHomeInfo(home),
     appSettingsRead: readAgentSettingsWithCapabilities,
-    diagnosticsRead: input => Promise.resolve(readDiagnosticState(project.path, input)),
+    diagnosticsRead: input => Promise.resolve({ ...(readDiagnosticState(project.path, input) as Record<string, unknown>), appUpdate: appUpdateService?.snapshot() }),
     modelImageCapability: async input => modelImageCapabilityOperation((await readSettings()).codingBackend, input.model, input.verify === true),
     appSettingsWrite: (input) => applyAppSettingWrite(input),
     modpackPlan: async (concept) => {
+      if (concept.scanInstalled === true) return scanModpackDependencies(requireModProviderRegistry(), project, signal)
       if (!isModpackProject(project)) throw new Error('current project is not a modpack')
       const plan = await planModpack(requireModProviderRegistry(), project, concept as unknown as Parameters<typeof planModpack>[2], mcmodService, signal)
       await saveManualModRequirements(project, plan.manualRequired ?? [])
       return plan
     },
     modpackApplyPlan: async (plan) => {
+      if ('dependencyScanId' in plan) return installModpackDependencies(requireModProviderRegistry(), project, plan, signal)
       if (!isModpackProject(project)) throw new Error('current project is not a modpack')
       return applyModpackPlan(requireModProviderRegistry(), project, plan as unknown as Parameters<typeof applyModpackPlan>[2], signal)
     },
@@ -6434,7 +6824,7 @@ function normalizeReadablePath(value: string, project: ProjectInfo = requireProj
 }
 
 function describeAgentRunError(error: unknown): string {
-  if (error instanceof Error && error.name === 'ExternalAgentContextStallError') return error.message
+  if (error instanceof Error && ['ExternalAgentContextStallError', 'QuotaChargeAnomalyError'].includes(error.name)) return error.message
   diagnosticJournal.record({ subsystem: 'ai', operation: 'task-error', phase: 'error', level: 'error', message: 'AI task failed before user-facing translation', error })
   if (error instanceof Error && error.name === 'AbortError') return 'Agent 任务已停止，停止前完成的修改已保留'
   if (error instanceof Error && error.name === 'TimeoutError') return describeAiFailureForUser('上游模型响应超时')
@@ -6442,6 +6832,7 @@ function describeAgentRunError(error: unknown): string {
 }
 
 function isRecoverableAgentRunError(error: unknown, message: string): boolean {
+  if (error instanceof QuotaChargeAnomalyError) return true
   if (error instanceof Error && ['AbortError', 'ExternalAgentContextStallError', 'ExternalAgentTransientFailureError', 'ExternalAgentNoOutputTimeoutError', 'ExternalAgentEmptyResponseError', 'ResumedPromptRejectionError'].includes(error.name)) return true
   return /Review Agent rejected completion|Mandatory workflow incomplete|ModMind 完成检查未通过|recovery snapshot|recovery point|session.{0,40}reject|no-output-timeout|timed out|timeout|stream disconnected|connection (?:reset|closed|refused)|ECONNRESET|ETIMEDOUT|ENOTFOUND|(?:^|\D)(?:401|402|403|404|429|500|502|503|504)(?:\D|$)|API Key|审计|工作流未完成|恢复(?:点|快照)|线路繁忙|连接中断|响应超时|没有返回任何内容|会话.{0,20}拒绝|凭证已失效|额度不足|模型接口或所选模型不存在/i.test(message)
 }
@@ -6635,9 +7026,15 @@ async function localServerAgentOperation(project: ProjectInfo, input: Record<str
       result = await manager.runScenario(input.steps as Parameters<LocalServerManager['runScenario']>[0], signal)
     } else if (input.operation === 'start') {
       if (localTestService?.isBusy()) throw new Error('请先停止页面中的本机测试')
-      const cancel = (): void => { void manager.stop().catch(() => undefined) }
-      signal?.throwIfAborted(); signal?.addEventListener('abort', cancel, { once: true })
-      try { result = await manager.start() } finally { signal?.removeEventListener('abort', cancel) }
+      const existing = manager.getState()
+      signal?.throwIfAborted()
+      if (existing.running && existing.projectPath && sameProjectPath(project.path, existing.projectPath)) {
+        result = existing
+      } else {
+        const cancel = (): void => { void manager.stop().catch(() => undefined) }
+        signal?.addEventListener('abort', cancel, { once: true })
+        try { result = await manager.start() } finally { signal?.removeEventListener('abort', cancel) }
+      }
     } else throw new Error('不支持的服务端操作')
   } catch (error) { operationError = error }
   const state = manager.getState()
@@ -6729,12 +7126,16 @@ async function runExternalCodingAgent(
   lifecycle: { onBackendReady?: () => void; onProgress?: (item: PipelineEvent) => void } = {}
 ): Promise<CodingResult> {
   const project = requireProject()
-  const signal = taskSignal ?? new AbortController().signal
+  const chargeAbort = new AbortController()
+  const signal = taskSignal ? AbortSignal.any([taskSignal, chargeAbort.signal]) : chargeAbort.signal
   throwIfAborted(signal, 'Agent 任务已停止')
   const surface: AiSurface = context.surface === 'inspiration' ? 'inspiration' : 'workspace'
   const beginnerAgent = surface === 'workspace' && (context.agentMode === 'beginner' || recovery?.agentMode === 'beginner')
   const isInspiration = usesInspirationWorkflow({ ...context, ...(beginnerAgent ? { agentMode: 'beginner' } : {}) })
-  const modelSelection = normalizeAiModelSelection(context.modelSelection ?? recovery?.modelSelection)
+  const run = context.runId ? activeAiRuns.get(context.runId) : undefined
+  const liveSelection = run?.liveSelection ?? new LiveAiSelection()
+  liveSelection.initialize(normalizeAiModelSelection(context.modelSelection ?? (recovery?.backend === backend ? recovery.modelSelection : undefined)))
+  const modelSelection = liveSelection.selection
   const selectedFeatures = beginnerAgent ? undefined : context.workbenchFeatures ?? recovery?.workbenchFeatures
   const workbenchFeatures = selectedFeatures === undefined ? undefined : normalizeWorkbenchFeatures(selectedFeatures)
   if (project.draft && !isInspiration && !beginnerAgent) throw new Error('当前项目仅用于对话，请先补齐版本和平台信息，再开始制作')
@@ -6797,16 +7198,17 @@ async function runExternalCodingAgent(
   const inspirationFeatures = surface === 'inspiration' ? normalizeInspirationFeatures(context.inspirationFeatures) : undefined
   const inspirationKnowledgeBaseline = inspirationFeatures?.knowledgeOrganization ? await projectKnowledgeStore().read(project.path) : []
   const savedExternalConfiguration = settings.externalAgents?.[externalBackend] ?? {}
-  const runExternalConfiguration = savedExternalConfiguration
+  let runExternalConfiguration = savedExternalConfiguration
   const localCodexConfig = !usesQuota && runExternalConfiguration.mode !== 'hosted'
     ? await readLocalCodexConfig().catch(() => null) : null
   const localCodexModel = runExternalConfiguration.model || localCodexConfig?.model
   const localCodexContextWindow = runExternalConfiguration.modelContextWindows?.[localCodexModel ?? '']
+    ?? runExternalConfiguration.declaredModelContextWindows?.[localCodexModel ?? '']
     ?? (localCodexConfig && localCodexConfig.model === localCodexModel ? localCodexConfig.contextWindow : undefined)
   const localCodexManualCompactLimit = runExternalConfiguration.modelAutoCompactTokenLimits?.[localCodexModel ?? '']
     ?? (localCodexConfig && localCodexConfig.model === localCodexModel ? localCodexConfig.autoCompactTokenLimit : undefined)
   const localCodexAutoCompactLimit = localCodexModel
-    ? resolveCodexAutoCompactTokenLimit(localCodexModel, { baseUrl: localCodexConfig?.baseUrl, contextWindow: localCodexContextWindow, allowLongerContext: settings.allowLongerContext }, localCodexManualCompactLimit)
+    ? resolveCodexAutoCompactTokenLimit(localCodexModel, { baseUrl: localCodexConfig?.baseUrl, contextWindow: localCodexContextWindow, declaredContextWindow: runExternalConfiguration.declaredModelContextWindows?.[localCodexModel ?? ''], declaredMaxOutputTokens: runExternalConfiguration.declaredModelContextOutputTokens?.[localCodexModel ?? ''], allowLongerContext: settings.allowLongerContext }, localCodexManualCompactLimit)
     : undefined
   let executionUsage: import('../shared/types').AiTokenUsage | undefined
   const safetyReviewerConfig: AiReviewerConfig = { reviewMode: 'codex-auto' }
@@ -6853,6 +7255,7 @@ async function runExternalCodingAgent(
   if (!snapshot) {
     throw new Error('无法创建外部代理任务快照')
   }
+  const editedItems = new Set<string>()
   const before = isInspiration
     ? new Map<string, string>()
     : recovery
@@ -6917,6 +7320,10 @@ async function runExternalCodingAgent(
   }
   activeTask.workflow = workflow
   const writeTask = (): Promise<void> => isInspiration ? Promise.resolve() : writeActiveAiTask(activeTask, project)
+  liveSelection.onSelection = selection => {
+    activeTask.modelSelection = selection
+    workflowWrite = workflowWrite.then(writeTask).catch(() => undefined)
+  }
   updateManagedDownloadAudit(workflow, project, prompt, activeTask.changedFiles, activeTask.state.managedDownloads ?? [], activeTask.state.managedDownloadFailures ?? [], activeTask.state.nativeCoveredDownloads ?? [])
   const missingRecoveryStages = recovery
     ? auditWorkflow(workflow, recovery.changedFiles, buildUsed, runtimeUsed, recovery.state.todo).missing
@@ -7004,7 +7411,20 @@ async function runExternalCodingAgent(
     await writeTask()
     return { success: true, artifact }
   }, () => ({ ...requireMinecraftRuntime().buildRecoveryState(), buildDiagnostics: gradleDiagnosticState(project.path) }))
+  const chargeMonitor = usesQuota ? new QuotaChargeMonitor({
+    signal,
+    history: quotaChargeHistory,
+    target: async () => quotaChargeTarget(await readDeviceCredentials(), codexSetup?.environment.MODMIND_THIRD_PARTY_API_KEY),
+    readUsage: (target, usageSignal) => queryDeviceUsage(target.siteUrl, target.apiKey, usageSignal),
+    onAnomaly: error => {
+      diagnosticJournal.record({ subsystem: 'ai', operation: 'quota-charge-guard', phase: 'paused', level: 'warning',
+        message: error.message, data: { runId: context.runId, projectPath: project.path, thresholdCredits: 30, rule: error.rule } })
+      chargeAbort.abort(error)
+    }
+  }) : undefined
   try {
+    await chargeMonitor?.start()
+    throwIfAborted(signal)
     let managedExternalEnvironment = usesQuota
       ? codexSetup?.environment
       : codexSetup?.environment ?? await awaitWithAbort(externalAgentRunEnvironment(externalBackend, {
@@ -7027,9 +7447,17 @@ async function runExternalCodingAgent(
     const initialExternalPrompt = recovery
       ? `${prompt}${unifiedHandoff}\n\nContinue the unfinished action from the unified conversation context. Do not recap context or announce preparation; proceed with the next substantive action.${missingRecoveryStages.length ? ` Suggested unfinished checks: ${missingRecoveryStages.join(', ')}.` : ''} Do not repeat completed work.`
       : prompt
-    const platformPrompt = project.kind === 'server-plugin' ? `${initialExternalPrompt}\n\n${serverPluginContext(project, isInspiration)}` : project.loader === 'netease-pc' || project.loader === 'netease-mobile'
-      ? `${initialExternalPrompt}\n\n${NETEASE_CODING_WORKFLOW}`
-      : initialExternalPrompt
+    const fallbackPrompt = context.fallbackPrompt ?? recovery?.fallbackPrompt
+    const turnPrompts = isInspiration
+      ? await creation.inspirationPrompts(initialExternalPrompt, fallbackPrompt).catch(error => {
+        diagnosticJournal.record({ subsystem: 'ai', operation: 'inspiration-workbench-sync', level: 'warning', message: '灵感台读取工作台任务记录失败', data: { projectPath: project.path }, error })
+        const unavailable = '\n\n工作台任务同步暂时读取失败；涉及最新工作进度时，使用 modmind_creation_context 的 state 查询。'
+        return { prompt: initialExternalPrompt + unavailable, ...(fallbackPrompt ? { fallbackPrompt: fallbackPrompt + unavailable } : {}) }
+      })
+      : { prompt: initialExternalPrompt, fallbackPrompt }
+    const platformPrompt = project.kind === 'server-plugin' ? `${turnPrompts.prompt}\n\n${serverPluginContext(project, isInspiration)}` : project.loader === 'netease-pc' || project.loader === 'netease-mobile'
+      ? `${turnPrompts.prompt}\n\n${NETEASE_CODING_WORKFLOW}`
+      : turnPrompts.prompt
     const externalRunOptions: ExternalAgentRunOptions = {
       inspirationFeatures,
       workbenchFeatures,
@@ -7056,29 +7484,61 @@ async function runExternalCodingAgent(
         ...(runExternalConfiguration.modelContextWindows?.[runExternalConfiguration.model ?? ''] ? { model_context_window: runExternalConfiguration.modelContextWindows[runExternalConfiguration.model ?? ''] } : {}),
         ...(localCodexAutoCompactLimit !== undefined ? { model_auto_compact_token_limit: localCodexAutoCompactLimit } : {})
       } } : {}),
-      ...(usesQuota ? {
-        liveConfiguration: quotaConfiguration,
-        refreshConfiguration: async (configurationSignal: AbortSignal) => {
-          const revision = quotaConfiguration.current()
-          const config = await awaitWithAbort(readBeginnerAgentServerConfig(modelSelection), configurationSignal)
-          const prepared = await prepareQuotaCodex(project, sessionScope, undefined, configurationSignal, config)
-          codexSetup = prepared
+      liveConfiguration: liveSelection.configuration,
+      refreshConfiguration: async (configurationSignal: AbortSignal) => {
+        const revision = liveSelection.configuration.current()
+        const selection = liveSelection.selection
+        const currentSettings = settingsForAiSelection(await readSettings(), backend, selection)
+        runExternalConfiguration = currentSettings.externalAgents?.[externalBackend] ?? {}
+        const configured = runExternalConfiguration
+        if (usesQuota) await quotaConfiguration.acquire(configurationSignal)
+        const config = usesQuota ? await readBeginnerAgentServerConfig(selection)
+          : configured.mode === 'hosted' ? await configuredCodexServerConfig(configured) : undefined
+        throwIfAborted(configurationSignal)
+        if (config) {
+          const prepared = usesQuota
+            ? await prepareQuotaCodex(project, sessionScope, undefined, configurationSignal, config)
+            : await prepareConfiguredCodex(project, sessionScope, configured, undefined, configurationSignal)
           throwIfAborted(configurationSignal)
-          const adapterUrl = await chatCompletionsAdapter.baseUrl(config.baseUrl, `${codexProviderIdentity(config)}:${revision.sequence}`, revision.signal, config.model, config.model, config.reasoningEffort ?? null)
+          codexSetup = prepared
+          externalRunOptions.sessionHome = prepared.home
+          externalRunOptions.model = config.model
+          const adapterUrl = await chatCompletionsAdapter.baseUrl(config.baseUrl, `${codexProviderIdentity(config)}:${activeTask.runId}:${revision.sequence}`, revision.signal, config.model, config.model, config.reasoningEffort ?? null)
+          throwIfAborted(configurationSignal)
           diagnosticJournal.record({ subsystem: 'ai', operation: 'execution-configuration', phase: 'prepared', message: `执行模型 ${config.model}`, data: { runId: activeTask.runId, revision: revision.sequence, baseUrl: config.baseUrl, model: config.model } })
+          activeTask.modelSelection = selection ?? { model: config.model, reasoningLevel: config.reasoningEffort ?? 'auto' }
+          await writeTask()
           return {
-            executable: prepared.executable, env: prepared.environment, sessionHome: prepared.home, adapterRouteId: prepared.adapterRouteId,
+            executable: prepared.executable, env: prepared.environment, sessionHome: prepared.home,
+            adapterRouteId: adapterUrl.match(/\/adapter\/([a-f0-9]{32})\/v1\/?$/)?.[1],
             model: config.model, modelProvider: 'thirdparty', reasoningEffort: config.reasoningEffort,
             providerConfig: {
               'model_providers.thirdparty.base_url': adapterUrl,
               'model_providers.thirdparty.env_key': 'MODMIND_THIRD_PARTY_API_KEY',
               'model_providers.thirdparty.wire_api': 'responses',
-              'model_providers.thirdparty.requires_openai_auth': false
+              'model_providers.thirdparty.requires_openai_auth': false,
+              ...(prepared.contextWindow ? { model_context_window: prepared.contextWindow } : {}),
+              model_auto_compact_token_limit: resolveCodexAutoCompactTokenLimit(config.model, config, config.autoCompactTokenLimit)
             },
             retryScope: createHash('sha256').update(`${config.baseUrl}\n${codexProviderIdentity(config)}\n${revision.sequence}`).digest('hex').slice(0, 24)
           }
         }
-      } : {}),
+        const local = await readLocalCodexConfig().catch(() => null)
+        const detected = await detectInstalledCodex(configured)
+        if (!detected.installed) throw new Error('Codex CLI 未安装或不在 PATH 中')
+        const model = configured.model || local?.model
+        const contextWindow = configured.modelContextWindows?.[model ?? ''] ?? configured.declaredModelContextWindows?.[model ?? ''] ?? (local?.model === model ? local?.contextWindow : undefined)
+        const compactLimit = model ? resolveCodexAutoCompactTokenLimit(model, { baseUrl: local?.baseUrl, contextWindow, allowLongerContext: currentSettings.allowLongerContext }, configured.modelAutoCompactTokenLimits?.[model] ?? (local?.model === model ? local?.autoCompactTokenLimit : undefined)) : undefined
+        throwIfAborted(configurationSignal)
+        codexSetup = undefined
+        externalRunOptions.sessionHome = undefined
+        externalRunOptions.model = model
+        activeTask.modelSelection = selection ?? (model ? { model, reasoningLevel: configured.reasoningEffort ?? 'auto' } : undefined)
+        await writeTask()
+        return { executable: detected.executable, env: undefined, sessionHome: undefined, adapterRouteId: undefined, model, modelProvider: undefined, reasoningEffort: configured.reasoningEffort,
+          providerConfig: { ...(contextWindow ? { model_context_window: contextWindow } : {}), ...(compactLimit !== undefined ? { model_auto_compact_token_limit: compactLimit } : {}) },
+          retryScope: `${backend}:${revision.sequence}` }
+      },
       project,
       workflowSourceDirectory: bundledCodexSkillsDirectory(),
       pluginTarget: createPluginBridgeTarget(project.path),
@@ -7090,7 +7550,7 @@ async function runExternalCodingAgent(
       // A conversation owns its native CLI thread. Inspiration may resume
       // that thread for context, but never gets workspace recovery sessions.
       resumeSession: context.resumeSession === true || (!isInspiration && Boolean(nativeSessionId)),
-      ...(context.fallbackPrompt || recovery?.fallbackPrompt ? { fallbackPrompt: context.fallbackPrompt ?? recovery?.fallbackPrompt } : {}),
+      ...(turnPrompts.fallbackPrompt ? { fallbackPrompt: turnPrompts.fallbackPrompt } : {}),
       readOnly: isInspiration,
       ...(nativeSessionId ? { sessionId: nativeSessionId } : {}),
       ...(context.forkFrom ? { forkFrom: context.forkFrom } : {}),
@@ -7098,7 +7558,7 @@ async function runExternalCodingAgent(
       signal: signal ?? new AbortController().signal,
       persistentRetry: true,
       onStarted: () => {
-        const configuredContextWindow = codexSetup?.contextWindow ?? (!usesQuota ? runExternalConfiguration.modelContextWindows?.[runExternalConfiguration.model ?? ''] : undefined)
+        const configuredContextWindow = codexSetup?.contextWindow ?? (!usesQuota ? runExternalConfiguration.modelContextWindows?.[runExternalConfiguration.model ?? ''] ?? runExternalConfiguration.declaredModelContextWindows?.[runExternalConfiguration.model ?? ''] : undefined)
         if (configuredContextWindow) {
           executionUsage = { contextWindow: configuredContextWindow, contextWindowSource: 'configuration', model: codexSetup?.model ?? runExternalConfiguration.model, backend }
           sendAiOutput(event, 'usage', '', sessionId, project.path, context.runId, { usage: executionUsage })
@@ -7110,8 +7570,8 @@ async function runExternalCodingAgent(
       },
       onUsage: usage => {
         executionUsage = { ...usage, contextTokens: usage.contextTokens ?? (usage.cumulative ? executionUsage?.contextTokens : usage.inputTokens),
-          contextWindow: codexSetup?.contextWindow ?? (!usesQuota ? runExternalConfiguration.modelContextWindows?.[runExternalConfiguration.model ?? ''] : undefined) ?? usage.contextWindow ?? executionUsage?.contextWindow,
-          contextWindowSource: codexSetup?.contextWindow || !usesQuota && runExternalConfiguration.modelContextWindows?.[runExternalConfiguration.model ?? ''] ? 'configuration' : 'runtime',
+          contextWindow: codexSetup?.contextWindow ?? (!usesQuota ? runExternalConfiguration.modelContextWindows?.[runExternalConfiguration.model ?? ''] ?? runExternalConfiguration.declaredModelContextWindows?.[runExternalConfiguration.model ?? ''] : undefined) ?? usage.contextWindow ?? executionUsage?.contextWindow,
+          contextWindowSource: codexSetup?.contextWindow || !usesQuota && (runExternalConfiguration.modelContextWindows?.[runExternalConfiguration.model ?? ''] ?? runExternalConfiguration.declaredModelContextWindows?.[runExternalConfiguration.model ?? '']) ? 'configuration' : 'runtime',
           model: usage.model ?? codexSetup?.model ?? runExternalConfiguration.model, backend }
         sendAiOutput(event, 'usage', '', sessionId, project.path, context.runId, { usage: executionUsage })
         if (!isInspiration) void creation.mutate(state => {
@@ -7254,6 +7714,7 @@ async function runExternalCodingAgent(
           sendCodingProgress(pipelineEvent('writing', '项目已创建', `${project.name} · ${project.loader} ${project.minecraftVersion}`, 'success'))
           return { project: { ...project }, guidance: codingWorkflowPrompt(project), next: '项目已创建。需求明确就直接继续制作；否则询问一个必要问题并给出选项和推荐。无需再次确认开始，也不要重建工程。' }
         },
+        ...itemToolsForProject(project, signal, editedItems),
         resourcePackOperation: input => resourcePackAgentOperation(project, input),
         serverOperation: input => localServerAgentOperation(project, input, signal),
         creationContext: input => creationContextOperation(project, input),
@@ -7723,7 +8184,7 @@ async function runExternalCodingAgent(
         javaHomeScan: () => scanConfiguredJavaHomes(),
         javaHomeProbe: (home) => probeJavaHomeInfo(home),
         appSettingsRead: readAgentSettingsWithCapabilities,
-        diagnosticsRead: input => Promise.resolve(readDiagnosticState(project.path, input)),
+        diagnosticsRead: input => Promise.resolve({ ...(readDiagnosticState(project.path, input) as Record<string, unknown>), appUpdate: appUpdateService?.snapshot() }),
         modelImageCapability: input => modelImageCapabilityOperation(backend, input.model, input.verify === true),
         appSettingsWrite: (input) => applyAppSettingWrite(input)
         ,imageGenerate: async (input) => {
@@ -7731,31 +8192,9 @@ async function runExternalCodingAgent(
           const toolDirectory = (project.toolDataDirectory ?? '.modmind').replaceAll('\\', '/')
           await scopedFilePath(project.path, toolDirectory)
           const outputRelative = path.posix.join(toolDirectory, 'image-studio', 'generated')
-          const outputRoot = await scopedFilePath(project.path, outputRelative)
+          await scopedFilePath(project.path, outputRelative)
           const generated = await generateStudioImage(input, 'agent', signal)
-          // Cancelling a later batch stops remote work, but already paid images
-          // still need to be preserved locally before returning the final result.
-          await fs.mkdir(outputRoot, { recursive: true })
-          const files: string[] = []
-          const assets: Array<{ path?: string; dataUrl?: string; handoffAvailable: boolean }> = []
-          for (const [index, asset] of generated.assets.entries()) {
-            const match = /^data:image\/(?:png|jpeg|webp);base64,([A-Za-z0-9+/=]+)$/.exec(asset.dataUrl)
-            let relative: string | undefined
-            if (match) {
-              const extension = asset.dataUrl.startsWith('data:image/jpeg;') ? 'jpg' : asset.dataUrl.startsWith('data:image/webp;') ? 'webp' : 'png'
-              relative = path.posix.join(outputRelative, `${generated.jobId}-${index + 1}.${extension}`)
-              await fs.writeFile(await scopedFilePath(project.path, relative), Buffer.from(match[1], 'base64'))
-              files.push(relative)
-            }
-            // Blockbench accepts a maximum 8 MiB PNG data URL. Give the
-            // agent a bounded handoff so it can process or bind the image
-            // without granting read access to ModMind's protected folder.
-            const handoffAvailable = asset.dataUrl.startsWith('data:image/') && asset.dataUrl.length <= 8 * 1024 * 1024
-            assets.push({ ...(relative ? { path: relative } : {}), ...(handoffAvailable ? { dataUrl: asset.dataUrl } : {}), handoffAvailable })
-          }
-          const cancelled = signal?.aborted === true
-          const error = generated.error ?? (cancelled ? '生成已停止，已完成的图片已保存' : undefined)
-          return { success: !error, cancelled, jobId: generated.jobId, files, assets, credits: generated.credits, hosted: generated.hosted, revisedPrompt: generated.revisedPrompt, ...(error ? { error } : {}) }
+          return saveGeneratedImages(generated, project.path, outputRelative, app.getPath('userData'), signal?.aborted === true)
         },
         imageStudioInfo: (includeModels) => requireImageStudio().describe(includeModels),
         imageProcess: (operation, dataUrl, options) => requireImageStudio().process(operation, dataUrl, options),
@@ -7770,17 +8209,16 @@ async function runExternalCodingAgent(
     }
     const completedAnswer = (candidate: Awaited<ReturnType<typeof runExternalAgent>>): string => candidate.finalAnswer?.text
       ?? selectFinalAiAnswer(bufferedFinalResponse, candidate.summary, deliveredResponseContents)
-    const result = await aiRuntimeActivityContext.run(reportRuntimeActivity, () => runExternalAgent(externalRunOptions))
+    const result = await aiRuntimeActivityContext.run(reportRuntimeActivity, () => runExternalAgent(externalRunOptions)
+      .catch(async (error: unknown) => { throw await adaptContextWindowAfterOverflow(error, externalRunOptions.model) }))
+    chargeMonitor?.stop()
+    throwIfAborted(signal)
     if (!completedAnswer(result)) {
       throw Object.assign(new Error('本轮已结束，但未收到完整回复。已保留当前修改和会话，请检查后再继续。'), { name: 'ExternalAgentOutputError' })
     }
     moduleTasks.assertCollected(); buildTasks.assertCollected()
     playerTestService?.assertReadyForSignal(signal)
     const targetChanges = isInspiration ? [] : await creation.finishTargets(creationTaskId)
-    if (!isInspiration) await creation.mutate(state => {
-      const task = state.tasks.find(item => item.id === creationTaskId)
-      if (task) { task.answer = result.summary.slice(0, 4000); task.elapsedMs = Date.now() - new Date(task.createdAt).getTime() }
-    })
     if (activeTask.conversationId && result.sessionId) {
       await conversationStore.setNativeState(project.path, activeTask.conversationId, generation, backend, result.sessionId, result.nativeTurnId, turnId, externalRunOptions.sessionHome).catch(() => undefined)
     }
@@ -7859,6 +8297,9 @@ async function runExternalCodingAgent(
     }
     if (saveProjectReport) await fs.writeFile(resolveProjectPath('docs/last-ai-response.txt'), sanitizeAiUserText(finalResponse), 'utf8')
     if (!isInspiration) await clearActiveAiTask(project, taskId)
+    if (!isInspiration) await creation.finish(creationTaskId, {
+      status: 'completed', changedFiles, buildVerified: buildUsed, runtimeVerified: runtimeUsed, warnings: activeTask.state.warnings
+    }, sanitizeAiUserText(finalResponse))
     // Publish the completed task result as one dedicated event. The last
     // candidate response is intentionally withheld from the ordinary stream
     // so consumers cannot render it once as progress and once as the answer.
@@ -7879,18 +8320,20 @@ async function runExternalCodingAgent(
       tests,
       warnings: activeTask.state.warnings,
       snapshot,
+      ...(editedItems.size ? { itemEditorIds: [...editedItems] } : {}),
       changedFiles,
       intent: finalIntent,
       todo: activeTask.state.todo
     }
   } catch (error) {
+    error = chargeMonitor?.error ?? error
     await workflowWrite.catch(() => undefined)
     // Stop delegated writers before hashing the parent's failure checkpoint.
     await buildTasks.close()
     await moduleTasks.close()
     if (!isInspiration) {
       const message = error instanceof Error ? error.message : String(error)
-      const cancelled = error instanceof Error && error.name === 'AbortError'
+      const cancelled = error instanceof Error && ['AbortError', 'QuotaChargeAnomalyError'].includes(error.name)
       const actionRequired = error instanceof Error && ['AutomaticApprovalUnavailableError', 'ExternalAgentContextStallError'].includes(error.name)
         || /(?:401|402|403|API Key|凭证|额度|余额|权限|模型.*不存在|CLI 未安装)/i.test(message)
       activeTask.lifecycle = cancelled ? 'paused' : actionRequired ? 'action_required' : 'paused'
@@ -7905,12 +8348,17 @@ async function runExternalCodingAgent(
           .filter((file) => before.get(file) !== failedHashes.get(file))
       }
       await writeTask().catch(() => undefined)
+      await creation.finish(creationTaskId, {
+        status: cancelled ? 'cancelled' : 'failed', changedFiles: activeTask.changedFiles,
+        buildVerified: false, runtimeVerified: false, warnings: activeTask.state.warnings, error: message
+      }).catch(() => undefined)
     }
     if (isInspiration) await fs.rm(path.join(project.path, projectDataDirectory(project), 'snapshots', snapshot.id), { recursive: true, force: true }).catch(() => undefined)
     // Keep the snapshot and active task for automatic or manual recovery in the workspace.
     flushBufferedProgress()
     throw error
   } finally {
+    chargeMonitor?.stop()
     await buildTasks.close()
     await moduleTasks.close()
     await playerTestService?.stopNativeForSignal(signal)
@@ -8106,12 +8554,12 @@ function registerIpc(): void {
   diagnosticHandle('itemEditor:save', async (_event, projectPath: string, input: ItemEditorSaveInput) => {
     const project = requireProject()
     if (typeof projectPath !== 'string' || !sameProjectPath(projectPath, project.path)) throw new Error('项目已经切换，请重新打开物品编辑器')
-    return saveManagedItem(project, input)
+    return manageProjectItem(project, { operation: 'save', definition: input })
   })
   diagnosticHandle('itemEditor:remove', async (_event, projectPath: string, id: string, revision: number) => {
     const project = requireProject()
     if (typeof projectPath !== 'string' || !sameProjectPath(projectPath, project.path)) throw new Error('项目已经切换，请重新打开物品编辑器')
-    return removeManagedItem(project, id, revision)
+    return manageProjectItem(project, { operation: 'remove', id, revision })
   })
   diagnosticHandle('itemEditor:importTexture', async (_event, projectPath: string) => {
     const project = requireProject()
@@ -8147,6 +8595,7 @@ function registerIpc(): void {
   })
   diagnosticHandle('app:reinstallLatest', async (_event, confirmed: unknown) => {
     if (confirmed !== true) throw new Error('请先确认重装')
+    const reinstallTarget = await checkPublishedAppVersion(app.getVersion())
     if (!appUpdateService) throw new Error('自动更新服务尚未就绪')
     const options = {
       executablePath: process.execPath,
@@ -8154,7 +8603,7 @@ function registerIpc(): void {
       localAppDataPath: process.env.LOCALAPPDATA || path.join(app.getPath('home'), 'AppData', 'Local'),
       homePath: app.getPath('home'), tempPath: app.getPath('temp'),
       protectedPaths: [...(await readRecentProjects()).map(project => project.path), ...(currentProject ? [currentProject.path] : []), app.getPath('desktop'), app.getPath('documents'), app.getPath('downloads')],
-      updateUrl: configuredAppUpdateUrl(), helperScriptPath: path.join(process.resourcesPath, 'reinstall-app.ps1')
+      currentVersion: app.getVersion(), releaseFeedUrl: reinstallTarget.feedUrl, signedRelease: reinstallTarget.signedRelease, updateUrl: configuredAppUpdateUrl(), helperScriptPath: path.join(process.resourcesPath, 'reinstall-app.ps1')
     }
     return appUpdateService.reinstallLatest(async () => confirmed === true,
       report => prepareCleanReinstall({ ...options, report }),
@@ -8171,6 +8620,7 @@ function registerIpc(): void {
   diagnosticHandle('downloads:clearFinished', () => downloadActivities.clearFinished())
   diagnosticHandle('device:getState', () => readDeviceState())
   diagnosticHandle('device:authorize', () => beginDeviceAuthorization())
+  diagnosticHandle('device:getProfile', (_event, force?: boolean) => readAccountProfile(force === true))
   diagnosticHandle('device:cancelAuthorization', () => cancelDeviceAuthorization())
   diagnosticHandle('device:disconnectLocal', () => disconnectDeviceLocally())
   diagnosticHandle('device:refreshUsage', () => refreshDeviceUsage())
@@ -8186,7 +8636,7 @@ function registerIpc(): void {
   diagnosticHandle('image-studio:getSettings', () => requireImageStudio().getSettings())
   diagnosticHandle('image-studio:saveSettings', (_event, value) => requireImageStudio().saveSettings(value))
   diagnosticHandle('image-studio:capabilities', () => requireImageStudio().capabilities())
-  diagnosticHandle('image-studio:generate', (_event, value: ImageGenerationRequest) => generateStudioImage(value, 'manual'))
+  diagnosticHandle('image-studio:generate', (event, value: ImageGenerationRequest) => manualImageRequest(event.sender, value, (input, signal) => generateStudioImage(input, 'manual', signal)))
   diagnosticHandle('image-studio:process', (_event, operation: 'perfect-pixel' | 'remove-background', dataUrl: string, options) => runDiagnosticOperation('image-studio', operation, 'Image processing', () => requireImageStudio().process(operation, dataUrl, options), { inputBytes: Buffer.byteLength(dataUrl, 'utf8') }))
   diagnosticHandle('image-studio:history', () => requireImageStudio().history())
   diagnosticHandle('image-studio:saveAsset', async (_event, dataUrl: string, suggestedName: string) => {
@@ -8401,7 +8851,7 @@ function registerIpc(): void {
     return state
   })
   diagnosticHandle('minecraft:syncProjectMod', () => requireMinecraftRuntime().syncProjectMod())
-  diagnosticHandle('minecraft:syncModpack', () => requireMinecraftRuntime().syncModpack())
+  diagnosticHandle('minecraft:syncModpack', () => syncCurrentModpack())
   diagnosticHandle('minecraft:syncKubeJsServerScripts', () => syncCurrentKubeJsServerScripts())
   diagnosticHandle('minecraft:listMods', () => requireMinecraftRuntime().listMods())
   diagnosticHandle('minecraft:removeMod', (_event, name: string) => requireMinecraftRuntime().removeMod(name))
@@ -8831,7 +9281,7 @@ function registerIpc(): void {
     await rememberRecentProject(project)
     return project
   })
-  diagnosticHandle('modpack:sync', () => requireMinecraftRuntime().syncModpack())
+  diagnosticHandle('modpack:sync', () => syncCurrentModpack())
   diagnosticHandle('modpack:listContent', (_event, refresh?: unknown) => listModpackContent(requireProject(), refresh === true))
   diagnosticHandle('modpack:importContent', async (_event, kind: ModpackContentKind, scope?: ModpackContentScope) => {
     const project = requireProject()
@@ -8958,6 +9408,7 @@ function registerIpc(): void {
     const project = requireProject()
     if (!isModpackProject(project)) throw new Error('current project is not a modpack')
     if (!input || typeof input !== 'object') throw new Error('modpack concept must be an object')
+    if ((input as Record<string, unknown>).scanInstalled === true) return scanModpackDependencies(requireModProviderRegistry(), project)
     const plan = await planModpack(requireModProviderRegistry(), project, input as Parameters<typeof planModpack>[2], mcmodService)
     await saveManualModRequirements(project, plan.manualRequired ?? [])
     return plan
@@ -8966,6 +9417,7 @@ function registerIpc(): void {
     const project = requireProject()
     if (!isModpackProject(project)) throw new Error('current project is not a modpack')
     if (!input || typeof input !== 'object') throw new Error('modpack plan must be an object')
+    if ('dependencyScanId' in input) return installModpackDependencies(requireModProviderRegistry(), project, input as Record<string, unknown>)
     return applyModpackPlan(requireModProviderRegistry(), project, input as Parameters<typeof applyModpackPlan>[2])
   })
   const ftbProject = (expected: unknown): ProjectInfo => {
@@ -9106,7 +9558,7 @@ function registerIpc(): void {
         ({ source, downloaded, total }) => progress(`正在从 ${source} 下载 Minecraft 兼容 Java`, 0.05 + 0.35 * (total > 0 ? downloaded / total : 0), downloaded, total)
       )
       progress('正在下载并安装服务端 Loader', 0.42)
-      const runtime = await installServerRuntime({
+      const runtime = await installCachedServerRuntime(path.join(app.getPath('userData'), 'server-scenario-runtimes'), {
         serverPack: pack,
         javaPath: runtimeJavaPath,
         onDownloadProgress: ({ source, downloaded, total }) => progress(`正在从 ${source.label} 下载服务端 Loader`, total ? 0.42 + 0.5 * downloaded / total : undefined, downloaded, total)
@@ -10107,6 +10559,7 @@ function registerIpc(): void {
     })
   })
   diagnosticHandle('diagnostics:readState', (_event, limit: unknown) => readDiagnosticState(currentProject?.path, { limit }))
+  diagnosticHandle('diagnostics:savePageSnapshot', (event, page: DiagnosticPageSnapshot) => diagnosticPages.save(event.sender.id, page))
   diagnosticHandle('diagnostics:pickAttachments', async event => {
     const selected = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender) ?? mainWindow!, { title: '选择日志、账单或现场附件', properties: ['openFile', 'multiSelections'] })
     return selected.canceled ? [] : diagnosticAttachments.register(event.sender.id, selected.filePaths)
@@ -10131,6 +10584,12 @@ function registerIpc(): void {
   })
   diagnosticHandle('external-agents:scanLocal', () => scanConfiguredCodex())
   diagnosticHandle('external-agents:configure', (_event, kind: ExternalAgentKind, configuration: ExternalAgentConfiguration) => configureExternalAgentConnection(kind, configuration))
+  diagnosticHandle('external-agents:listProfiles', () => manageCodexProfiles({ action: 'list' }))
+  diagnosticHandle('external-agents:saveProfile', (_event, input: CodexProfileInput) => manageCodexProfiles({ action: 'save', profile: input }))
+  diagnosticHandle('external-agents:deleteProfile', (_event, id: string) => manageCodexProfiles({ action: 'delete', id }))
+  diagnosticHandle('external-agents:setActiveProfile', (_event, id: string) => manageCodexProfiles({ action: 'activate', id }))
+  diagnosticHandle('external-agents:testConnection', (_event, input: { baseUrl: string; apiKey?: string; id?: string }) => testCodexProfileConnection(input))
+
   diagnosticHandle('external-agents:history', async (_event, kind: ExternalAgentKind) => {
     if (kind !== 'codex') throw new Error('不支持的外部代理')
     const project = aiProjectContext.getStore() ?? currentProject
@@ -10270,7 +10729,7 @@ function registerIpc(): void {
       const cancellation = error instanceof Error && error.name === 'AbortError'
       const recoverable = cancellation || isRecoverableAgentRunError(error, message)
       // This execution has ended, even when its saved task can be resumed later.
-      sendAiOutput(event, cancellation || message.includes('连续整理上下文') ? 'warning' : 'error', message, sessionId, project.path, run.id, { terminal: true, recoverable, backend: run.backend })
+      sendAiOutput(event, cancellation || error instanceof QuotaChargeAnomalyError || message.includes('连续整理上下文') ? 'warning' : 'error', message, sessionId, project.path, run.id, { terminal: true, recoverable, backend: run.backend })
       throw new Error(message)
     }
 
@@ -10327,7 +10786,19 @@ function registerIpc(): void {
     if (!project) throw new Error('项目不存在或不是有效 ModMind 项目')
     return aiProjectTaskState(project.path)
   })
-  diagnosticHandle('ai:resumeRecovery', async (event, projectPath?: string, conversationId?: string, features?: WorkbenchFeatures) => {
+  diagnosticHandle('ai:updateModelSelection', async (event, selection: import('../shared/aiSelection').SurfaceAiSelection, target: { projectPath: string; surface: 'workspace' | 'inspiration'; conversationId: string }) => {
+    if (!selection || !['codex', 'quota'].includes(selection.backend) || !target || !['workspace', 'inspiration'].includes(target.surface) || typeof target.projectPath !== 'string' || typeof target.conversationId !== 'string' || !target.conversationId) throw new Error('模型切换参数无效')
+    const normalized = normalizeAiModelSelection(selection)!
+    const project = await resolveAiProject({ projectPath: target.projectPath })
+    let updated = false
+    for (const run of runsForProject(project.path)) {
+      if (run.senderId !== event.sender.id || run.backend !== selection.backend || run.surface !== target.surface || run.conversationId !== target.conversationId) continue
+      run.liveSelection?.update(normalized)
+      updated = true
+    }
+    return { updated }
+  })
+  diagnosticHandle('ai:resumeRecovery', async (event, projectPath?: string, conversationId?: string, features?: WorkbenchFeatures, requestedSelection?: import('../shared/aiSelection').SurfaceAiSelection) => {
     if (false) {
       aiCancelRequests.delete(event.sender.id)
       const error = new Error('AI 编程已停止')
@@ -10342,22 +10813,31 @@ function registerIpc(): void {
     if (conversationId !== undefined && aiConversationIdForSession(recovery) !== conversationId) throw new Error('该未完成任务属于另一个对话，请切换到原对话继续')
     const executionProfile = recovery.executionProfile === 'beginner-unlimited' ? 'beginner-unlimited' : 'standard'
     const backend = recovery.backend === 'quota' || recovery.backend === 'codex' ? recovery.backend : 'codex'
+    const modelSelection = await resolveRecoveryAiSelection(backend, requestedSelection, async () => {
+      if (backend === 'quota') {
+        return readBeginnerAiPreferences()
+      }
+      const configured = (await readSettings()).externalAgents?.[backend]
+      return configured?.model?.trim() ? { model: configured.model, reasoningLevel: configured.reasoningEffort ?? 'auto' } : undefined
+    }, recovery.modelSelection)
     const recoveryConversation = recovery.conversationId ? await conversationStore.readContext(project.path, recovery.conversationId).catch(() => null) : null
     const recoveryTurnId = `turn-${recovery.taskId}`
     const run: ActiveAiRun = { id: aiRunId(event.sender.id, project.path, recovery.sessionId), senderId: event.sender.id, startedAt: recovery.startedAt, sessionId: recovery.sessionId, sessionScope: recovery.sessionScope, projectPath: project.path, executionProfile, backend, surface: 'workspace', ...(recovery.conversationId ? { conversationId: recovery.conversationId } : {}), ...(recoveryConversation ? { generation: recoveryConversation.generation } : {}), turnId: recoveryTurnId }
     const controller = new AbortController()
     try {
-      return await withAiRun(run, controller, () => runExternalCodingAgent(event, recovery.prompt, recovery.sessionId, backend, executionProfile, recovery, { runId: run.id, surface: 'workspace', projectPath: project.path, fallbackPrompt: recovery.fallbackPrompt ?? recovery.prompt, ...(recovery.conversationId ? { conversationId: recovery.conversationId } : {}), ...(recoveryConversation ? { generation: recoveryConversation.generation } : {}), turnId: recoveryTurnId }, controller.signal))
+      return await withAiRun(run, controller, () => runExternalCodingAgent(event, recovery.prompt, recovery.sessionId, backend, executionProfile, recovery, { modelSelection, runId: run.id, surface: 'workspace', projectPath: project.path, fallbackPrompt: recovery.fallbackPrompt ?? recovery.prompt, ...(recovery.conversationId ? { conversationId: recovery.conversationId } : {}), ...(recoveryConversation ? { generation: recoveryConversation.generation } : {}), turnId: recoveryTurnId }, controller.signal))
     } catch (error) {
       const message = describeAgentRunError(error)
       const cancellation = error instanceof Error && error.name === 'AbortError'
       const recoverable = cancellation || isRecoverableAgentRunError(error, message)
-      sendAiOutput(event, cancellation || message.includes('连续整理上下文') ? 'warning' : 'error', message, recovery.sessionId, project.path, run.id, { terminal: true, recoverable, backend: run.backend })
+      sendAiOutput(event, cancellation || error instanceof QuotaChargeAnomalyError || message.includes('连续整理上下文') ? 'warning' : 'error', message, recovery.sessionId, project.path, run.id, { terminal: true, recoverable, backend: run.backend })
       throw new Error(message)
     }
 
   })
-  diagnosticHandle('ai:switchBackend', async (event, requestedBackend: AgentSettings['codingBackend'], projectPath?: string, sessionScope?: string, switchId?: number): Promise<AiBackendSwitchResult> => {
+  diagnosticHandle('ai:switchBackend', async (event, requestedBackend: AgentSettings['codingBackend'], projectPath?: string, sessionScope?: string, switchId?: number, requestedSelection?: import('../shared/aiSelection').SurfaceAiSelection): Promise<AiBackendSwitchResult> => {
+    if (requestedSelection && requestedSelection.backend !== requestedBackend) throw new Error('模型与目标引擎不匹配')
+    const targetSelection = normalizeAiModelSelection(requestedSelection)
     if (!['quota', 'codex'].includes(requestedBackend)) throw new Error('不支持的 AI 内核')
     const project = projectPath?.trim() ? await readProjectInfo(path.resolve(projectPath)) : requireProject()
     if (!project) throw new Error('项目不存在或无效')
@@ -10391,9 +10871,6 @@ function registerIpc(): void {
     let backendReady = false
     const controller = new AbortController()
     const previousSwitch = activeAiBackendSwitches.get(key)
-    if (previousSwitch && !previousSwitch.controller.signal.aborted) {
-      previousSwitch.controller.abort(Object.assign(new Error('Agent 切换已被后续选择取代'), { name: 'AbortError' }))
-    }
     const activeSwitch = { sequence: switchState.sequence, controller }
     activeAiBackendSwitches.set(key, activeSwitch)
     startupTimer = setTimeout(() => {
@@ -10405,7 +10882,13 @@ function registerIpc(): void {
     }, AI_BACKEND_START_TIMEOUT_MS)
     startupTimer.unref?.()
     try {
-      abortWorkspaceRuns(project.path)
+      const switchingRuns = runsForProject(project.path).filter(run => run.surface === 'workspace')
+      const revisions = switchingRuns.map(run => ({ live: run.liveSelection!.configuration, revision: run.liveSelection!.configuration.begin() }))
+      try {
+        await Promise.all(revisions.map(({ live }) => live.waitForIdle(controller.signal)))
+        if (previousSwitch && !previousSwitch.controller.signal.aborted) previousSwitch.controller.abort(Object.assign(new Error('Agent 切换已被后续选择取代'), { name: 'AbortError' }))
+        abortWorkspaceRuns(project.path)
+      } finally { for (const { live, revision } of revisions) live.finish(revision) }
       await awaitWithAbort(waitForWorkspaceRunsToStop(project.path), controller.signal, 'Agent 切换已停止')
       if (!aiBackendSwitchCoordinator.isCurrent(switchState)) return { status: 'superseded', backend: requestedBackend }
       recovery = await awaitWithAbort(readActiveAiTask(project), controller.signal, 'Agent 切换已停止')
@@ -10443,7 +10926,7 @@ function registerIpc(): void {
         requestedBackend,
         activeRun.executionProfile,
         activeRecovery,
-        { runId: activeRun.id, surface: 'workspace', projectPath: project.path, sessionScope: scope, resumeSession: true, fallbackPrompt: activeRecovery.fallbackPrompt ?? activeRecovery.prompt, ...(activeRecovery.conversationId ? { conversationId: activeRecovery.conversationId } : {}), ...(recoveryConversation ? { generation: recoveryConversation.generation } : {}), turnId: recoveryTurnId },
+        { modelSelection: targetSelection, runId: activeRun.id, surface: 'workspace', projectPath: project.path, sessionScope: scope, resumeSession: true, fallbackPrompt: activeRecovery.fallbackPrompt ?? activeRecovery.prompt, ...(activeRecovery.conversationId ? { conversationId: activeRecovery.conversationId } : {}), ...(recoveryConversation ? { generation: recoveryConversation.generation } : {}), turnId: recoveryTurnId },
         controller.signal,
         {
           onBackendReady: () => {
@@ -10471,7 +10954,7 @@ function registerIpc(): void {
       const message = describeAgentRunError(effectiveError)
       const cancellation = effectiveError instanceof Error && effectiveError.name === 'AbortError'
       const recoverable = cancellation || isRecoverableAgentRunError(effectiveError, message)
-      if (recovery && run) sendAiOutput(event, cancellation || message.includes('连续整理上下文') ? 'warning' : 'error', message, recovery.sessionId, project.path, run.id, { terminal: true, recoverable, backend: run.backend })
+      if (recovery && run) sendAiOutput(event, cancellation || error instanceof QuotaChargeAnomalyError || message.includes('连续整理上下文') ? 'warning' : 'error', message, recovery.sessionId, project.path, run.id, { terminal: true, recoverable, backend: run.backend })
       throw new Error(message)
     } finally {
       if (startupTimer) clearTimeout(startupTimer)
@@ -10689,10 +11172,7 @@ app.whenReady().then(async () => {
         case 'minecraftSyncModpack': {
           const project = requireProject()
           if (project.kind !== 'modpack') throw new Error('实例同步仅适用于当前整合包项目')
-          return withMinecraftResourceLock(() => {
-            if (!currentProject || !sameProjectPath(project.path, currentProject.path)) throw new Error('项目已切换，请在当前整合包重新同步')
-            return requireMinecraftRuntime().syncModpack()
-          })
+          return syncCurrentModpack(project)
         }
         case 'minecraftSyncKubeJsServerScripts': return syncCurrentKubeJsServerScripts()
         case 'overlayGetState': return pluginOverlayWindowState(pluginId)

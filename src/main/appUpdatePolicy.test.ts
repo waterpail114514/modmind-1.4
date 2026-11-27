@@ -25,9 +25,9 @@ describe('app update policy', () => {
     expect(decideAppUpdate('1.4.0-beta.3', '1.4.0-beta.2')).toMatchObject({ updateAvailable: false })
   })
 
-  it('always lets beta installations move to the latest stable release', () => {
+  it('keeps prerelease installations ahead of older stable releases', () => {
     expect(decideAppUpdate('2.0.0-beta.5', '1.3.12')).toMatchObject({
-      currentChannel: 'beta', targetChannel: 'stable', updateAvailable: true
+      currentChannel: 'beta', targetChannel: 'stable', updateAvailable: false
     })
   })
 

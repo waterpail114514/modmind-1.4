@@ -10,7 +10,7 @@ let root: string
 const current = '1.4.14'
 const stateName = 'app-changelog-state.json'
 beforeEach(async () => { root = await fs.mkdtemp(path.join(os.tmpdir(), 'modmind-changelog-')) })
-afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }) })
+afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 25 }) })
 async function launch(version = current, isPackaged = true): Promise<AppChangelogService> {
   const service = new AppChangelogService({ currentVersion: version, userDataPath: root, isPackaged, installMarkerPath: path.join(root, 'install.txt') })
   await service.initialize()
@@ -45,6 +45,27 @@ describe('app changelog startup persistence', () => {
     expect(first.snapshot().automatic).toBe(true)
     await first.markPresented()
     expect((await launch()).snapshot().automatic).toBe(true)
+  })
+  it('retains the upgrade range after presentation and restart without exposing future drafts', async () => {
+    await launch('1.4.27')
+    const upgraded = await launch('1.4.28')
+    expect(upgraded.snapshot().updatedVersions).toEqual(['1.4.28'])
+    await upgraded.markPresented()
+    expect((await launch('1.4.28')).snapshot()).toMatchObject({ automatic: false, updatedVersions: ['1.4.28'] })
+    expect((await launch('1.4.29')).snapshot().updatedVersions).toEqual(['1.4.29'])
+  })
+  it('includes skipped and pending releases until an upgrade has actually been presented', async () => {
+    await launch('1.4.27')
+    await launch('1.4.28')
+    const upgraded = await launch('1.4.29')
+    expect(upgraded.snapshot().updatedVersions).toEqual(['1.4.29', '1.4.28'])
+    await upgraded.markPresented()
+    expect((await launch('1.4.29')).snapshot().updatedVersions).toEqual(['1.4.29', '1.4.28'])
+    expect((await launch('1.4.14')).snapshot().updatedVersions).toBeUndefined()
+  })
+  it('discards invalid optional upgrade ranges while preserving a valid launch record', async () => {
+    await fs.writeFile(path.join(root, stateName), JSON.stringify({ schemaVersion: 1, highestVersion: current, pendingVersion: null, previousVersion: 7 }))
+    expect((await launch()).snapshot()).toMatchObject({ automatic: false, updatedVersions: undefined })
   })
   it('suppresses downgrade and returning to an already run version', async () => {
     await launch()

@@ -1,3 +1,5 @@
+import { sameApiBaseUrl } from '../shared/apiConnection'
+import { synchronizeCodexProfiles } from './codexProfiles'
 import { readFileSync, promises as fs } from 'node:fs'
 import path from 'node:path'
 import os from 'node:os'
@@ -8,7 +10,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { normalizeAppearance } from '../shared/appTheme'
 import { normalizeAgentApprovalMode } from '../shared/agentApproval'
 import { mergeAgentSettingsPatch } from '../shared/agentSettingsPatch'
-import { normalizeModelContextWindows, normalizeModelAutoCompactTokenLimits } from '../shared/modelContext'
+import { normalizeModelContextWindows, normalizeDeclaredModelContextWindows, normalizeModelAutoCompactTokenLimits } from '../shared/modelContext'
 import { isReasoningEffort, normalizeReasoningEffortOptions, selectedReasoningEfforts, reasoningSelectionEffort } from '../shared/modelReasoning'
 import { writeSettingsFile } from './settingsFile'
 
@@ -43,10 +45,10 @@ async function fixture() {
   }
   await fs.writeFile(target, JSON.stringify(initial))
   const state: any = vm.createContext({
-    fs: { ...fs }, path, Buffer, URL, randomUUID, console,
-    app: { getPath: () => root }, agentSettingsWriteTail: Promise.resolve(),
+    fs: { ...fs }, path, Buffer, URL, randomUUID, console, sameApiBaseUrl, synchronizeCodexProfiles, LEGACY_CODEX_PROFILE_ID: 'legacy-codex',
+    activeAiRuns: new Map(), app: { getPath: () => root }, agentSettingsWriteTail: Promise.resolve(),
     normalizeAppearance, normalizeAgentApprovalMode, mergeAgentSettingsPatch,
-    normalizeModelContextWindows, normalizeModelAutoCompactTokenLimits, isReasoningEffort,
+    normalizeModelContextWindows, normalizeDeclaredModelContextWindows, normalizeModelAutoCompactTokenLimits, isReasoningEffort,
     normalizeReasoningEffortOptions, selectedReasoningEfforts, reasoningSelectionEffort,
     safeStorage: { isEncryptionAvailable: () => true, encryptString: (value: string) => Buffer.from(value), decryptString: (value: Buffer) => value.toString() },
     writeSettingsFile, readLocalCodexConfig: async () => null, validateCodexAutoCompactTokenLimit: () => {},
@@ -92,6 +94,17 @@ describe('settings persistence audit regressions', () => {
     expect(await fs.readFile(target)).toEqual(old)
     expect(await fs.readFile(beginner, 'utf8')).toBe('{"model":"old-model"}')
     expect((await fs.readdir(root)).sort()).toEqual(['beginner-ai-preferences.json', 'settings.json'])
+  }, 15_000)
+
+  it('AUD193 retries a transient settings lock and persists the chosen model', async () => {
+    const { root, state } = await fixture()
+    const target = path.join(root, 'beginner-ai-preferences.json')
+    await fs.writeFile(target, '{"model":"old-model"}')
+    const rename = fs.rename.bind(fs)
+    const replace = vi.spyOn(fs, 'rename').mockRejectedValueOnce(Object.assign(new Error('busy'), { code: 'EPERM' })).mockImplementation(rename)
+    await state.writeStoredBeginnerAiPreferences({ model: 'chosen-model' })
+    expect(JSON.parse(await fs.readFile(target, 'utf8')).model).toBe('chosen-model')
+    expect(replace).toHaveBeenCalledTimes(2)
   })
 
   it('AUD108 preserves old bytes after a partial temporary write failure and permits retry', async () => {

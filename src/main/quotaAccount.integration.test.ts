@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import vm from 'node:vm'
+import { accountAppearance } from '../shared/accountProfile'
 import ts from 'typescript'
 import { describe, expect, it, vi } from 'vitest'
 import type { DeviceUsage } from '../shared/types'
@@ -40,6 +41,7 @@ function harness(usage?: DeviceUsage) {
   }
   const fetcher = vi.fn<typeof fetch>(async () => new Response(JSON.stringify({ success: true, data: usage ?? zeroUsage() })))
   const sandbox = {
+    accountAppearance,
     AbortSignal, DeviceApiError, QUOTA_USAGE_MAX_AGE_MS: 120_000,
     readDeviceCredentials: vi.fn(async (): Promise<Credentials | null> => credentials),
     queryDeviceUsage: vi.fn((site: string, key: string, signal: AbortSignal) => queryDeviceUsage(site, key, signal, fetcher)),

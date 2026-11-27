@@ -141,6 +141,22 @@ describe('ConversationStore', () => {
     expect((await store.eventsSince(project, 'ws-batch', 0)).events).toHaveLength(20)
   }, 30_000)
 
+  it('batches reasoning deltas without rewriting the conversation index', async () => {
+    const { project, store, data } = await fixture()
+    const id = 'ws-reasoning-batch'
+    await store.ensureProjection(project, { id, surface: 'workspace' })
+    const append = vi.spyOn(data, 'appendJournal')
+    const jobs = Array.from({ length: 80 }, (_, index) => store.appendOutput(project, {
+      kind: 'reasoning', content: String(index), time: 'T', conversationId: id, generation: 0, turnId: 'turn',
+      reasoning: { phase: 'delta', channel: 'summary', index: 0 }
+    }))
+    await store.flush()
+    const events = await Promise.all(jobs)
+    expect(append.mock.calls.map(([, key]) => key)).toEqual(['.modmind/conversations-v3/ws-reasoning-batch.jsonl'])
+    expect(events.map(event => event.sequence)).toEqual(Array.from({ length: 80 }, (_, index) => index + 1))
+    expect((await store.eventsSince(project, id, 0)).events).toHaveLength(80)
+  })
+
   it('updates a large compatible summary baseline without rewriting it for each mutation', async () => {
     const { project, userData, store, data } = await fixture()
     const template = await store.create(project, { id: 'ws-summary', surface: 'workspace' })

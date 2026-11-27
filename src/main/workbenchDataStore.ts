@@ -377,7 +377,7 @@ export class WorkbenchDataStore {
   }
 
   async conversationJournalPage(projectPath: string, relativePath: string, conversationId: string, generation: number, afterSequence: number, limit: number): Promise<ConversationEventRecord[]> {
-    const versions = await this.indexedJournalRead(projectPath, relativePath, target => this.journalIndex.versions(target, conversationId, generation), value => value !== null)
+    const versions = await this.indexedJournalRead(projectPath, relativePath, target => this.journalIndex.versions(target, conversationId, generation, afterSequence), value => value !== null)
     const versionCache = new Map<string, number>()
     const latest = (eventId: string): number => {
       const cached = versionCache.get(eventId)

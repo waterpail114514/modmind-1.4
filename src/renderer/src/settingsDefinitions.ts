@@ -1,3 +1,12 @@
+import type { AppChangelogTarget } from '../../shared/appChangelog'
+
+export const appChangelogSettingsTargets = {
+  'longer-context': { section: 'settings-ai', target: 'allow-longer-context' },
+  'custom-api': { section: 'settings-ai', target: 'custom-api-connections' },
+  appearance: { section: 'settings-appearance', target: 'settings-appearance' },
+  'ai-models': { section: 'settings-ai', target: 'settings-ai' }
+} satisfies Record<AppChangelogTarget, { section: string; target: string }>
+
 export const settingsCategories = [
   { id: 'general', label: '通用', description: '调整外观、通知与日常使用偏好。' },
   { id: 'ai', label: 'AI 与图像', description: '选择适合你的模型，管理图像服务与执行审批。' },
