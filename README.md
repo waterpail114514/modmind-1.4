@@ -14,19 +14,24 @@ AI 辅助开发 · 模组与整合包 · 资源创作 · 游戏测试
 
 ---
 
+> [!WARNING]
+> **ModMind 1.4 系列已停止维护（EOL）。**
+> 本仓库仅作历史代码与旧版安装包归档（最终版本：Windows `1.4.31` / macOS `1.4.26`），不再接收新功能开发或常规 bug 修复。
+> 请前往主仓库 **[waterpail114514/modmind](https://github.com/waterpail114514/modmind)** 或 [官网 ether-studio.top](https://ether-studio.top/) 使用持续维护的 **ModMind 2.0 正式系列**。
+
 ModMind 是面向 Minecraft 创作者的桌面工作台。你可以先在灵感台整理想法，再让 AI 协助编写代码、制作资源、处理依赖，并在项目中构建和测试。编辑器、对话、图片、模型、整合包和服务端工具都集中在同一个工作区。
 
-## 1.4 维护版
+## 1.4 系列（已停止维护）
 
-当前版本 **1.4.26**。保留内置创作工具与工作台，持续修复现有功能。本次改进长对话分段读取、加载反馈与会话切换；近期维护同时覆盖图像画布、诊断、构建恢复及后台游戏测试。完整记录见应用内更新日志。
+1.4 维护线已正式结束，不再提供后续更新。最后发布的历史版本为 Windows `1.4.31` 与 macOS `1.4.26`。新项目与日常使用请迁移至 **[ModMind 2.0](https://github.com/waterpail114514/modmind)**。
 
 ## 版本与仓库
 
-| 版本线 | 仓库 | 下载 |
+| 版本线 | 仓库 | 状态与下载 |
 | --- | --- | --- |
-| 桌面 2.0 预览版 | [modmind](https://github.com/waterpail114514/modmind) | [2.0.0-preview.1](https://github.com/waterpail114514/modmind/releases/tag/2.0.0-preview.1) |
-| 桌面 1.4 维护版 | [modmind-1.4](https://github.com/waterpail114514/modmind-1.4) | [最新维护版](https://github.com/waterpail114514/modmind-1.4/releases/latest) |
-| Android 独立版 | [modmind-mobile](https://github.com/waterpail114514/modmind-mobile) | [1.0.0-preview.1](https://github.com/waterpail114514/modmind-mobile/releases/tag/1.0.0-preview.1) |
+| 桌面 2.0 正式版 | [modmind](https://github.com/waterpail114514/modmind) | 持续维护 · [2.0.10](https://github.com/waterpail114514/modmind/releases/tag/2.0.10) |
+| 桌面 1.4 系列 | [modmind-1.4](https://github.com/waterpail114514/modmind-1.4) | **已停止维护** · [历史归档](https://github.com/waterpail114514/modmind-1.4/releases) |
+| Android 独立版 | [modmind-mobile](https://github.com/waterpail114514/modmind-mobile) | 预览维护中 · [发布页](https://github.com/waterpail114514/modmind-mobile/releases) |
 
 三个仓库保留各自开发历史。Android 独立版源码位于 `android-mobile/`，与桌面仓库中的 `android-twa/` 网页壳不同。
 
@@ -123,8 +128,6 @@ npm run build
 | macOS 未签名 | `npm run dist:mac:unsigned` | 在对应架构的 Mac 上运行 |
 | macOS 签名与公证 | `npm run dist:mac` | 对应架构的 Mac，以及 Apple 签名和公证凭据 |
 | Linux | `npm run dist:linux` | 输出 AppImage 和 ZIP |
-
-**没有 Mac 也可以构建。** 在 GitHub Actions 中运行 [Validate macOS](https://github.com/waterpail114514/modmind-1.4/actions/workflows/build-macos.yml)，云端会分别构建 arm64 和 x64，执行测试、打包应用启动检查和归档校验。通过后可从运行页面下载附件。
 
 <details>
 <summary><strong>维护者配置与更新分发</strong></summary>
